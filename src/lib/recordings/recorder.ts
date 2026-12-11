@@ -18,7 +18,7 @@
  * sending nothing. The worker's answer either confirms it, and what it held
  * goes out in order, or discards it, and nothing was ever sent.
  */
-import type { RecordedStep } from "./model"
+import type { NavigationKind, RecordedStep } from "./model"
 import { isSecretField, locatorsFor } from "./locators"
 
 export interface RecorderLabels {
@@ -104,6 +104,25 @@ function actionable(element: Element): Element {
   )
 }
 
+function isNavigableControl(element: Element): boolean {
+  if (element instanceof HTMLAnchorElement && element.hasAttribute("href")) return true
+  if (element instanceof HTMLButtonElement && element.type === "submit" && element.form !== null)
+    return true
+  if (
+    element instanceof HTMLInputElement &&
+    (element.type === "submit" || element.type === "image")
+  )
+    return true
+  return false
+}
+
+function initialNavigationKind(win: Window & typeof globalThis): NavigationKind {
+  const entry = win.performance?.getEntriesByType?.("navigation")?.[0] as
+    { type?: string } | undefined
+  if (entry?.type === "reload") return "reload"
+  if (entry?.type === "back_forward") return "manual"
+  return win.document.referrer ? "triggered" : "manual"
+}
 function isField(element: Element): boolean {
   if (element instanceof HTMLTextAreaElement) return true
   if ((element as HTMLElement).isContentEditable) return true
@@ -266,7 +285,14 @@ export function installTestRecorder(deps: RecorderDeps): TestRecorderHandle {
       return
     // A label clicks its control, which records itself.
     if (element instanceof HTMLLabelElement && element.control) return
-    step({ action: "click", target: locatorsFor(element) }, trusted(event))
+    step(
+      {
+        action: "click",
+        target: locatorsFor(element),
+        ...(isNavigableControl(element) ? { navigable: true } : {}),
+      },
+      trusted(event)
+    )
   }
 
   const onDoubleClick = (event: Event) => {
@@ -345,7 +371,7 @@ export function installTestRecorder(deps: RecorderDeps): TestRecorderHandle {
     if (win.location.href === lastUrl) return
     lastUrl = win.location.href
     flushAll()
-    step({ action: "navigate", url: lastUrl })
+    step({ action: "navigate", url: lastUrl, navigation: "spa" })
   }, 500)
 
   const onLeave = () => flushAll()
@@ -414,7 +440,7 @@ export function installTestRecorder(deps: RecorderDeps): TestRecorderHandle {
   for (const [type, listener, options] of listeners) doc.addEventListener(type, listener, options)
   win.addEventListener("pagehide", onLeave)
 
-  step({ action: "navigate", url: lastUrl })
+  step({ action: "navigate", url: lastUrl, navigation: initialNavigationKind(win) })
   if (!held) show()
 
   const remove = () => {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
 import test from "node:test"
-import { publishArchive, resolveReleaseCommit } from "./publish-archive.mjs"
+import { githubApi, publishArchive, resolveReleaseCommit } from "./publish-archive.mjs"
 
 const commit = "a".repeat(40),
   branch = "b".repeat(40)
@@ -44,6 +44,14 @@ function fixture({
     if (path.endsWith("/releases/1") && options.method === "PATCH") {
       release.draft = options.json.draft
       return release
+    }
+    if (path.endsWith("/releases/1") && !options.method) {
+      return release
+    }
+    if (path.includes("/releases/assets/") && options.method === "DELETE") {
+      const id = Number(path.split("/").pop())
+      release.assets = release.assets.filter((entry) => entry.id !== id)
+      return null
     }
     if (path.includes("uploads.github.com")) {
       if (moveDuringUpload) tagged = branch
@@ -145,4 +153,68 @@ test("draft lookup paginates and refuses to replace an interrupted archive with 
   await assert.rejects(publish(paginated), /different bytes/)
   assert.ok(requests.some((request) => request.path.endsWith("page=2")))
   assert.ok(requests.every((request) => !request.method))
+})
+
+test("D04: recovers an empty starter placeholder on a draft release after a 502 upload failure", async () => {
+  const { api, requests, release } = fixture({
+    draft: true,
+    asset: { id: 77, name: "test-0.1.1-chrome.zip", state: "starter", size: 0 },
+  })
+  assert.equal(await publish(api), "uploaded")
+  assert.equal(release.draft, false)
+  assert.ok(requests.some((r) => r.path.endsWith("/releases/assets/77") && r.method === "DELETE"))
+  assert.ok(requests.some((r) => r.path.includes("uploads.github.com") && r.method === "POST"))
+})
+
+test("D04: refuses to delete starter placeholder if tag moved, asset is non-empty, or release is published", async () => {
+  // 1) Tag moved before delete -> zero DELETE.
+  const moved = fixture({
+    draft: true,
+    moveAfterRead: true,
+    asset: { id: 77, name: "test-0.1.1-chrome.zip", state: "starter", size: 0 },
+  })
+  await assert.rejects(publish(moved.api), /tested commit/)
+  assert.ok(moved.requests.every((r) => r.method !== "DELETE"))
+
+  // 2) Non-empty starter or finalized asset on draft -> preserved, zero DELETE.
+  const nonEmpty = fixture({
+    draft: true,
+    asset: {
+      id: 78,
+      name: "test-0.1.1-chrome.zip",
+      state: "starter",
+      size: 12,
+      digest: "sha256:other",
+    },
+  })
+  await assert.rejects(publish(nonEmpty.api), /different bytes/)
+  assert.ok(nonEmpty.requests.every((r) => r.method !== "DELETE"))
+
+  // 3) Published release with starter asset -> NEVER deleted or overwritten.
+  const published = fixture({
+    draft: false,
+    asset: {
+      id: 79,
+      name: "test-0.1.1-chrome.zip",
+      state: "starter",
+      size: 0,
+      digest: "sha256:other",
+    },
+  })
+  await assert.rejects(publish(published.api), /different bytes/)
+  assert.ok(published.requests.every((r) => r.method !== "DELETE"))
+})
+
+test("D04: githubApi handles HTTP 204 No Content on asset deletion without JSON parse error", async () => {
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => new Response(null, { status: 204 })
+  try {
+    const api = githubApi("tok")
+    assert.equal(
+      await api("/repos/cognia-labs/test/releases/assets/77", { method: "DELETE" }),
+      null
+    )
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 })

@@ -686,6 +686,14 @@ export function NetworkRules({
       hint={message("rulesHint")}
       active={agentRules.length > 0}
     >
+      <div
+        className="sr-only"
+        data-testid="rules-apply-state"
+        data-applied={busy ? "pending" : "applied"}
+        aria-live="polite"
+      >
+        {busy ? message("rulesApplying") : ""}
+      </div>
       {status?.needsDnr ? (
         <div className="space-y-1 rounded-lg bg-muted/50 p-2" data-testid="rules-needs-dnr">
           <p className="text-[11px]">{message("rulesNeedsDnr")}</p>

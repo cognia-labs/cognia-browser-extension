@@ -137,4 +137,36 @@ describe("ImageAnnotator", () => {
     expect(screen.getByTestId("annotate-confirm")).toBeDisabled()
     expect(screen.getByTestId("annotate-confirm")).toHaveTextContent("annotateSaving")
   })
+
+  it("supports keyboard-only placement, movement, resize, and undo of marks (U15)", () => {
+    const { surface, onConfirm } = setup()
+    fireEvent.focus(surface)
+    expect(screen.getByTestId("annotate-cursor")).toBeInTheDocument()
+
+    // Move cursor right (+0.05 -> 0.55), place a box with Enter, move it down (+0.05), resize right (+0.05).
+    fireEvent.keyDown(surface, { key: "ArrowRight" })
+    fireEvent.keyDown(surface, { key: "Enter" })
+    expect(screen.getByTestId("annotate-shape-0")).toBeInTheDocument()
+    fireEvent.keyDown(surface, { key: "ArrowDown" })
+    fireEvent.keyDown(surface, { key: "ArrowRight", shiftKey: true })
+
+    // Escape deselects shape; switch to marker tool and place via explicit Place mark button.
+    fireEvent.keyDown(surface, { key: "Escape" })
+    fireEvent.click(screen.getByTestId("annotate-tool-marker"))
+    fireEvent.click(screen.getByTestId("annotate-place"))
+    expect(screen.getByTestId("annotate-note-1")).toBeInTheDocument()
+
+    // Undo via Backspace removes the selected marker cleanly.
+    fireEvent.keyDown(surface, { key: "Backspace" })
+    expect(screen.queryByTestId("annotate-note-1")).toBeNull()
+
+    fireEvent.click(screen.getByTestId("annotate-confirm"))
+    const [shapes] = onConfirm.mock.calls[0] as [Shape[]]
+    expect(shapes).toHaveLength(1)
+    expect(shapes[0]).toMatchObject({
+      kind: "box",
+      from: { x: expect.closeTo(0.45, 5), y: expect.closeTo(0.45, 5) },
+      to: { x: expect.closeTo(0.7, 5), y: expect.closeTo(0.65, 5) },
+    })
+  })
 })

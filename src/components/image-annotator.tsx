@@ -1,4 +1,4 @@
-import { useState, type PointerEvent } from "react"
+import { useState, type KeyboardEvent, type PointerEvent } from "react"
 import { Button, Input } from "@cognia/plugin-ui"
 import { ArrowUpRightIcon, CircleDotIcon, PencilIcon, SquareIcon, Undo2Icon } from "lucide-react"
 
@@ -155,6 +155,26 @@ function ShapeView({
  * a marker removed from the list renumbers the rest, so the numbers the agent
  * reads always run 1, 2, 3.
  */
+function moveShape(shape: Shape, dx: number, dy: number): Shape {
+  const shift = (p: Point): Point => ({ x: clamp01(p.x + dx), y: clamp01(p.y + dy) })
+  switch (shape.kind) {
+    case "marker":
+      return { ...shape, at: shift(shape.at) }
+    case "box":
+    case "arrow":
+      return { ...shape, from: shift(shape.from), to: shift(shape.to) }
+    case "pen":
+      return { ...shape, points: shape.points.map(shift) }
+  }
+}
+
+function resizeShape(shape: Shape, dx: number, dy: number): Shape {
+  if (shape.kind === "box" || shape.kind === "arrow") {
+    return { ...shape, to: { x: clamp01(shape.to.x + dx), y: clamp01(shape.to.y + dy) } }
+  }
+  return moveShape(shape, dx, dy)
+}
+
 export function ImageAnnotator({
   api,
   src,
@@ -168,7 +188,109 @@ export function ImageAnnotator({
   const [color, setColor] = useState<AnnotationColor>(ANNOTATION_COLORS[0])
   const [draft, setDraft] = useState<Shape | null>(null)
   const [size, setSize] = useState(FALLBACK_SIZE)
+  /** Keyboard reticle and active shape index for pointer-free placement & editing (U15). */
+  const [cursor, setCursor] = useState<Point>({ x: 0.5, y: 0.5 })
+  const [surfaceFocused, setSurfaceFocused] = useState(false)
+  const [selectedIndex, setSelectedIndex] = useState<number | null>(null)
   const full = shapes.length >= MAX_SHAPES
+
+  const placeAtCursor = () => {
+    if (full || saving) return
+    setShapes((current) => {
+      if (current.length >= MAX_SHAPES) return current
+      let created: Shape
+      if (tool === "marker") {
+        created = { kind: "marker", color, at: cursor, n: nextMarker(current), note: "" }
+      } else if (tool === "box") {
+        created = {
+          kind: "box",
+          color,
+          from: { x: clamp01(cursor.x - 0.1), y: clamp01(cursor.y - 0.1) },
+          to: { x: clamp01(cursor.x + 0.1), y: clamp01(cursor.y + 0.1) },
+        }
+      } else if (tool === "arrow") {
+        created = {
+          kind: "arrow",
+          color,
+          from: { x: clamp01(cursor.x - 0.08), y: clamp01(cursor.y + 0.06) },
+          to: { x: clamp01(cursor.x + 0.08), y: clamp01(cursor.y - 0.06) },
+        }
+      } else {
+        created = {
+          kind: "pen",
+          color,
+          points: [
+            { x: clamp01(cursor.x - 0.08), y: cursor.y },
+            { x: cursor.x, y: clamp01(cursor.y - 0.04) },
+            { x: clamp01(cursor.x + 0.08), y: cursor.y },
+          ],
+        }
+      }
+      const next = [...current, created]
+      setSelectedIndex(next.length - 1)
+      return next
+    })
+  }
+
+  const onSurfaceKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (saving) return
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault()
+      placeAtCursor()
+      return
+    }
+    if (event.key === "Escape") {
+      event.preventDefault()
+      setDraft(null)
+      setSelectedIndex(null)
+      return
+    }
+    if (
+      event.key === "Backspace" ||
+      event.key === "Delete" ||
+      ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z")
+    ) {
+      if (shapes.length === 0) return
+      event.preventDefault()
+      const removeAt =
+        selectedIndex !== null && selectedIndex < shapes.length ? selectedIndex : shapes.length - 1
+      setShapes((current) => renumber(current.filter((_, idx) => idx !== removeAt)))
+      setSelectedIndex((prev) => {
+        const nextLen = shapes.length - 1
+        if (nextLen <= 0) return null
+        return prev === null ? null : Math.min(prev, nextLen - 1)
+      })
+      return
+    }
+    const step = event.altKey ? 0.01 : 0.05
+    const delta: readonly [number, number] | null =
+      event.key === "ArrowLeft"
+        ? [-step, 0]
+        : event.key === "ArrowRight"
+          ? [step, 0]
+          : event.key === "ArrowUp"
+            ? [0, -step]
+            : event.key === "ArrowDown"
+              ? [0, step]
+              : null
+    if (!delta) return
+    event.preventDefault()
+    const [dx, dy] = delta
+    if (selectedIndex !== null && selectedIndex < shapes.length) {
+      const targetIndex = selectedIndex
+      setShapes((current) =>
+        current.map((shape, idx) =>
+          idx === targetIndex
+            ? event.shiftKey
+              ? resizeShape(shape, dx, dy)
+              : moveShape(shape, dx, dy)
+            : shape
+        )
+      )
+    } else {
+      setCursor((prev) => ({ x: clamp01(prev.x + dx), y: clamp01(prev.y + dy) }))
+    }
+  }
 
   const point = (event: PointerEvent<HTMLDivElement>): Point => {
     const bounds = event.currentTarget.getBoundingClientRect()
@@ -243,7 +365,7 @@ export function ImageAnnotator({
           <button
             key={entry}
             type="button"
-            className={`h-5 w-5 rounded-full border-2 ${color === entry ? "border-foreground" : "border-transparent"}`}
+            className={`h-5 w-5 rounded-full border-2 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring ${color === entry ? "border-foreground" : "border-transparent"}`}
             style={{ background: entry }}
             onClick={() => setColor(entry)}
             aria-label={api.message("annotateColor", [entry])}
@@ -254,10 +376,23 @@ export function ImageAnnotator({
         <span className="mx-1 h-4 w-px bg-border" aria-hidden="true" />
         <Button
           size="sm"
+          variant="outline"
+          className="h-6 px-2 text-[11px]"
+          disabled={full || saving}
+          onClick={placeAtCursor}
+          data-testid="annotate-place"
+        >
+          {api.message("annotatePlace")}
+        </Button>
+        <Button
+          size="sm"
           variant="ghost"
           className="h-6 w-6 p-0"
           disabled={shapes.length === 0}
-          onClick={() => setShapes((current) => renumber(current.slice(0, -1)))}
+          onClick={() => {
+            setShapes((current) => renumber(current.slice(0, -1)))
+            setSelectedIndex(null)
+          }}
           aria-label={api.message("annotateUndo")}
           title={api.message("annotateUndo")}
           data-testid="annotate-undo"
@@ -269,15 +404,27 @@ export function ImageAnnotator({
           variant="ghost"
           className="h-6 px-2 text-[11px]"
           disabled={shapes.length === 0}
-          onClick={() => setShapes([])}
+          onClick={() => {
+            setShapes([])
+            setSelectedIndex(null)
+          }}
           data-testid="annotate-clear"
         >
           {api.message("annotateClear")}
         </Button>
       </div>
       <div
-        className="relative cursor-crosshair touch-none select-none overflow-hidden rounded-control border border-border"
-        onPointerDown={onDown}
+        role="application"
+        tabIndex={0}
+        aria-label={api.message("annotateSurface")}
+        className="relative cursor-crosshair touch-none select-none overflow-hidden rounded-control border border-border focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+        onFocus={() => setSurfaceFocused(true)}
+        onBlur={() => setSurfaceFocused(false)}
+        onKeyDown={onSurfaceKeyDown}
+        onPointerDown={(event) => {
+          setSelectedIndex(null)
+          onDown(event)
+        }}
         onPointerMove={onMove}
         onPointerUp={onUp}
         onPointerCancel={() => setDraft(null)}
@@ -304,6 +451,18 @@ export function ImageAnnotator({
             <ShapeView key={index} shape={shape} size={size} index={index} />
           ))}
           {draft ? <ShapeView shape={draft} size={size} /> : null}
+          {surfaceFocused && selectedIndex === null ? (
+            <g data-testid="annotate-cursor">
+              <circle
+                cx={cursor.x * size.width}
+                cy={cursor.y * size.height}
+                r={Math.max(8, strokeWidth(size) * 2.5)}
+                fill="none"
+                stroke="#2563eb"
+                strokeWidth={Math.max(2, strokeWidth(size) * 0.75)}
+              />
+            </g>
+          ) : null}
         </svg>
       </div>
       {full ? (

@@ -29,6 +29,16 @@ export type StepAction = (typeof STEP_ACTIONS)[number]
 export const ASSERTION_KINDS = ["visible", "text", "value", "count", "url"] as const
 export type AssertionKind = (typeof ASSERTION_KINDS)[number]
 
+/**
+ * How a `navigate` step came about (F06):
+ * - `"reload"`: browser reload of the document (emits `page.reload()` even on the same URL).
+ * - `"manual"`: new document load without a referrer (omnibox / bookmark / back-forward).
+ * - `"triggered"`: new document load with a referrer from a prior page action.
+ * - `"spa"`: same-document history/hash URL change.
+ */
+export const NAVIGATION_KINDS = ["reload", "manual", "triggered", "spa"] as const
+export type NavigationKind = (typeof NAVIGATION_KINDS)[number]
+
 export interface RecordedStep {
   action: StepAction
   /** Locators best first, as Playwright expressions: `getByRole("button", { name: "Save" })`. */
@@ -38,6 +48,10 @@ export interface RecordedStep {
   /** A secret field: what was typed is not here. */
   secret?: boolean
   url?: string
+  /** Reliable navigation evidence when `action === "navigate"` (F06). */
+  navigation?: NavigationKind
+  /** True when a click targeted a link or form submit control that can navigate without a referrer (F06). */
+  navigable?: boolean
   assertion?: { kind: AssertionKind; expected?: string | number }
   at: number
 }
@@ -142,6 +156,10 @@ export function cleanStep(input: unknown): RecordedStep | null {
   const secret = record.secret === true
   const url = text(record.url, MAX_VALUE)
   if (action === "navigate" && !url) return null
+  const navigation = (NAVIGATION_KINDS as readonly unknown[]).includes(record.navigation)
+    ? (record.navigation as NavigationKind)
+    : undefined
+  const navigable = record.navigable === true
   const expected = assertion?.expected
   return {
     action,
@@ -159,6 +177,8 @@ export function cleanStep(input: unknown): RecordedStep | null {
       : {}),
     ...(secret ? { secret: true } : {}),
     ...(url ? { url } : {}),
+    ...(action === "navigate" && navigation ? { navigation } : {}),
+    ...(action === "click" && navigable ? { navigable: true } : {}),
     ...(action === "assert"
       ? {
           assertion: {
@@ -275,9 +295,18 @@ const CAUSES: readonly StepAction[] = ["click", "double_click", "press_key", "se
  * address typed in, a bookmark, a link opened from outside — the test has to
  * do itself.
  */
-function causedBy(steps: readonly RecordedStep[], at: number): boolean {
+function causedBy(steps: readonly RecordedStep[], step: RecordedStep): boolean {
   const last = [...steps].reverse().find((entry) => entry.action !== "assert")
-  return !!last && CAUSES.includes(last.action) && at - last.at <= CAUSED_NAVIGATION_MS
+  if (!last || !CAUSES.includes(last.action) || step.at - last.at > CAUSED_NAVIGATION_MS) {
+    return false
+  }
+  // A fresh document load without a referrer (typed URL, bookmark, back/forward)
+  // is manual unless the preceding action was explicitly navigable (e.g. an
+  // `<a href rel="noreferrer">` link or form submit control — F06).
+  if (step.navigation === "manual") {
+    return last.action === "click" && last.navigable === true
+  }
+  return true
 }
 
 /**
@@ -301,16 +330,26 @@ export function appendStep(steps: readonly RecordedStep[], step: RecordedStep): 
     const drop = before && before.action === "click" && same(before.target, step.target) ? 2 : 1
     return [...steps.slice(0, -drop), step]
   }
-  if (step.action === "navigate" && steps.length > 0) {
-    // The same address again (a reload, or the recorder put back) says nothing new.
+  if (step.action === "navigate") {
+    if (steps.length === 0) {
+      // The very first step of a recording always opens the page (`goto`),
+      // even if the tab happened to have been reloaded before recording began.
+      const { navigation: _initial, ...first } = step
+      return [first]
+    }
     const known = [...steps]
       .reverse()
       .find((entry) => entry.url !== undefined || entry.assertion?.kind === "url")
     const previous = known?.url ?? known?.assertion?.expected
+    // A genuine browser reload of the same URL is kept as a reload step (F06),
+    // whereas a duplicate same-URL navigate without reload evidence is folded.
+    if (step.navigation === "reload" && previous === step.url) {
+      return [...steps, step].slice(0, MAX_STEPS)
+    }
     if (previous === step.url) return [...steps]
     // A load nothing in the recording caused is a step the test must take:
     // checking for an address it never goes to would fail every run.
-    if (!causedBy(steps, step.at)) return [...steps, step].slice(0, MAX_STEPS)
+    if (!causedBy(steps, step)) return [...steps, step].slice(0, MAX_STEPS)
     // The load a click caused is not a step of its own: it is checked, not done.
     const check: RecordedStep = {
       action: "assert",
@@ -372,8 +411,12 @@ export function toPlaywright(recording: Recording): string {
     const before = lines.length
     switch (step.action) {
       case "navigate":
-        lines.push(`  await page.goto(${literal(step.url ?? recording.url)})`)
-        opened = true
+        if (step.navigation === "reload" && opened) {
+          lines.push("  await page.reload()")
+        } else {
+          lines.push(`  await page.goto(${literal(step.url ?? recording.url)})`)
+          opened = true
+        }
         break
       case "click":
         if (step.value === "checked") lines.push(`  await ${at}.check()`)

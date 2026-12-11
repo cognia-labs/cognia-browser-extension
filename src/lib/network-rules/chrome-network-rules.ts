@@ -39,16 +39,42 @@ export function createChromeNetworkRulesBrowser(): NetworkRulesBrowser {
       return (await chrome.tabs.get(tabId).catch(() => null))?.url ?? null
     },
     async setPageScripts(matches) {
+      const wanted = [...new Set(matches)].sort()
       const registered = await chrome.scripting.getRegisteredContentScripts({
         ids: [GATE_ID, LOADER_ID],
       })
-      if (registered.length > 0)
+      if (wanted.length === 0) {
+        if (registered.length > 0) {
+          await chrome.scripting.unregisterContentScripts({
+            ids: registered.map((script) => script.id),
+          })
+        }
+        return
+      }
+      const sameMatches = (entry: chrome.scripting.RegisteredContentScript | undefined) => {
+        if (!entry?.matches) return false
+        const current = [...new Set(entry.matches)].sort()
+        return current.length === wanted.length && current.every((m, idx) => m === wanted[idx])
+      }
+      const gate = registered.find((script) => script.id === GATE_ID)
+      const loader = registered.find((script) => script.id === LOADER_ID)
+      // Avoid unregistering + re-registering when matches did not change, and
+      // update atomically when both scripts are already registered (F09).
+      if (gate && loader) {
+        if (sameMatches(gate) && sameMatches(loader)) return
+        await chrome.scripting.updateContentScripts([
+          { id: GATE_ID, matches: wanted, js: [RULE_GATE_FILE.slice(1)] },
+          { id: LOADER_ID, matches: wanted, js: [RULE_LOADER_FILE.slice(1)] },
+        ])
+        return
+      }
+      if (registered.length > 0) {
         await chrome.scripting.unregisterContentScripts({
           ids: registered.map((script) => script.id),
         })
-      if (matches.length === 0) return
+      }
       const common = {
-        matches,
+        matches: wanted,
         runAt: "document_start" as const,
         allFrames: false,
         persistAcrossSessions: true,

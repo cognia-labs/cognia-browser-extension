@@ -48,6 +48,7 @@ describe("SESSION_KEYS", () => {
   it("is the only place a draft may live, and never overlaps local keys", () => {
     expect(Object.keys(SESSION_KEYS).sort()).toEqual([
       "draft",
+      "draftEdits",
       "panelView",
       "socketState",
       "statusHint",

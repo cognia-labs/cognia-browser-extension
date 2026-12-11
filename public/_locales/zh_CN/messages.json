@@ -74,6 +74,9 @@
   "submitPrepareFailed": {
     "message": "发送前无法保存提交状态。尚未发出请求，请重试。"
   },
+  "draftSaveFailed": {
+    "message": "无法在浏览器会话内存中保存当前草稿。"
+  },
   "pairGrant": {
     "message": "授予访问权限"
   },
@@ -653,6 +656,24 @@
   },
   "attachRegionConfirm": {
     "message": "使用此区域"
+  },
+  "attachRegionWhole": {
+    "message": "使用整张截图"
+  },
+  "attachRegionLeft": {
+    "message": "左 %"
+  },
+  "attachRegionTop": {
+    "message": "上 %"
+  },
+  "attachRegionWidth": {
+    "message": "宽 %"
+  },
+  "attachRegionHeight": {
+    "message": "高 %"
+  },
+  "attachRegionSurface": {
+    "message": "裁剪区域。拖动或用方向键移动，Shift 加方向键调整大小，回车确认。"
   },
   "attachFailed": {
     "message": "无法截取屏幕。"
@@ -1419,6 +1440,12 @@
   },
   "annotateHint": {
     "message": "在截图上绘制。每个编号标记可写一条备注，与图片一起以文字发送。"
+  },
+  "annotateSurface": {
+    "message": "标注画布。拖动或用方向键移动，回车放置标注，Shift 加方向键调整大小，退格撤销。"
+  },
+  "annotatePlace": {
+    "message": "放置标注"
   },
   "annotateToolBox": {
     "message": "方框"
@@ -2710,6 +2737,9 @@
   },
   "rulesErrorWorker": {
     "message": "扩展没有响应，请重试。"
+  },
+  "rulesApplying": {
+    "message": "正在应用规则…"
   },
   "rulesImportInvalid": {
     "message": "这个文件不是 Cognia 请求规则的导出文件。"

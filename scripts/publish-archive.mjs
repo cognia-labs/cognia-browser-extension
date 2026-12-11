@@ -43,25 +43,52 @@ export async function publishArchive({ api, repository, tag, version, commit, ar
   if (release) {
     const asset = release.assets.find((entry) => entry.name === name)
     if (asset) {
-      const existingDigest =
-        asset.digest ??
-        `sha256:${createHash("sha256")
-          .update(await api(`/repos/${repository}/releases/assets/${asset.id}`, { binary: true }))
-          .digest("hex")}`
-      if (existingDigest !== digest)
-        throw new Error(
-          "Published archive has different bytes; preserve it and publish a new version"
-        )
-      await assertTag()
-      if (release.draft) {
-        await api(`/repos/${repository}/releases/${release.id}`, {
-          method: "PATCH",
-          json: { draft: false },
-        })
+      const recoverableStarter =
+        release.draft === true &&
+        asset.state === "starter" &&
+        asset.size === 0 &&
+        Number.isInteger(asset.id)
+      if (recoverableStarter) {
+        // Re-verify both the tag and the release's draft + empty-starter state
+        // immediately before deleting a leftover failed-upload placeholder (D04).
         await assertTag()
-        return "published"
+        const fresh = await api(`/repos/${repository}/releases/${release.id}`)
+        const freshAsset = fresh.assets.find((entry) => entry.id === asset.id)
+        if (
+          fresh.draft !== true ||
+          fresh.tag_name !== tag ||
+          !freshAsset ||
+          freshAsset.name !== name ||
+          freshAsset.state !== "starter" ||
+          freshAsset.size !== 0
+        ) {
+          throw new Error(
+            "Release asset is no longer a recoverable draft starter; preserve it and publish a new version"
+          )
+        }
+        await api(`/repos/${repository}/releases/assets/${asset.id}`, { method: "DELETE" })
+        release = fresh
+      } else {
+        const existingDigest =
+          asset.digest ??
+          `sha256:${createHash("sha256")
+            .update(await api(`/repos/${repository}/releases/assets/${asset.id}`, { binary: true }))
+            .digest("hex")}`
+        if (existingDigest !== digest)
+          throw new Error(
+            "Published archive has different bytes; preserve it and publish a new version"
+          )
+        await assertTag()
+        if (release.draft) {
+          await api(`/repos/${repository}/releases/${release.id}`, {
+            method: "PATCH",
+            json: { draft: false },
+          })
+          await assertTag()
+          return "published"
+        }
+        return "unchanged"
       }
-      return "unchanged"
     }
   }
   if (release && !release.draft)
@@ -117,6 +144,7 @@ export function githubApi(token) {
     })
     if (response.status === 404 && options.missing) return null
     if (!response.ok) throw new Error(`GitHub API request failed: HTTP ${response.status}`)
+    if (response.status === 204) return null
     return options.binary ? Buffer.from(await response.arrayBuffer()) : response.json()
   }
 }

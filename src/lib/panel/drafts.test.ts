@@ -2,7 +2,15 @@ import type { PickedElement } from "../inspect/element-context"
 import { NO_INSIGHTS } from "../inspect/insights"
 import { measureBoxes, type Measurement } from "../inspect/measure"
 import type { CapturedPage } from "../panel-state"
-import { DRAFT_TTL_MS, isCapturedPage, isEmptyDraft, parseDraft, type PanelDraft } from "./drafts"
+import {
+  DRAFT_TTL_MS,
+  isCapturedPage,
+  isEmptyDraft,
+  mergeDraftWithEdits,
+  parseDraft,
+  parseDraftEdits,
+  type PanelDraft,
+} from "./drafts"
 
 const PAGE: CapturedPage = {
   tabId: 1,
@@ -225,5 +233,33 @@ describe("helpers", () => {
     expect(isCapturedPage({ ...PAGE, article: { text: 1 } })).toBe(false)
     expect(isEmptyDraft({ captured: null, extraPages: [], instruction: "  " })).toBe(true)
     expect(isEmptyDraft({ captured: null, extraPages: [], instruction: "x" })).toBe(false)
+  })
+
+  it("merges newer lightweight DraftEdits onto bulk PanelDraft while preserving older materials (U04)", () => {
+    const bulk = draft({ rev: 2, instruction: "old draft", savedAt: 1_000 })
+    const newerEdits = parseDraftEdits(
+      {
+        v: 1,
+        rev: 3,
+        instruction: "latest edit",
+        scope: "page",
+        workspaceId: "ws-2",
+        targetId: "t-2",
+        targetParams: { tone: "short" },
+        includeFullUrl: true,
+        captureTitle: "Edited title",
+        savedAt: 1_100,
+      },
+      1_200
+    )
+    const merged = mergeDraftWithEdits(bulk, newerEdits)
+    expect(merged?.instruction).toBe("latest edit")
+    expect(merged?.captured?.title).toBe("Edited title")
+    expect(merged?.captured?.tabId).toBe(PAGE.tabId)
+    expect(merged?.includeFullUrl).toBe(true)
+
+    // Older edits must NOT overwrite a newer bulk draft.
+    const olderEdits = parseDraftEdits({ ...newerEdits!, rev: 1, instruction: "stale" }, 1_200)
+    expect(mergeDraftWithEdits(bulk, olderEdits)?.instruction).toBe("old draft")
   })
 })

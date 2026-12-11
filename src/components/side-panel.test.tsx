@@ -4522,4 +4522,291 @@ describe("SidePanel — ADR-0228", () => {
       expect(state.submitted[0]).not.toHaveProperty("additionalContexts")
     })
   })
+
+  describe("Stage 4 — UX & list/draft stability (U04, U07, U08, U12)", () => {
+    it("U04: immediately persists latest instruction edit before 400ms bulk window and merges on reopen without writing to local storage", async () => {
+      const state = paired()
+      const first = renderPanel(state, FEATURED)
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      // Let bulk capture save once, then type a fresh edit and unmount IMMEDIATELY (0ms!).
+      await new Promise((resolve) => setTimeout(resolve, 450))
+      fireEvent.change(screen.getByTestId("instruction"), {
+        target: { value: "Last millisecond edit" },
+      })
+      await waitFor(() =>
+        expect(state.sessionStore.get(SESSION_KEYS.draftEdits)).toMatchObject({
+          instruction: "Last millisecond edit",
+        })
+      )
+      first.unmount()
+      // Never written to disk (`chrome.storage.local`).
+      expect(JSON.stringify([...state.store.entries()])).not.toContain("Last millisecond edit")
+
+      // Reopen: restores full captured page merged with latest edit!
+      renderPanel(state, FEATURED)
+      expect(await screen.findByTestId("capture-preview")).toBeInTheDocument()
+      expect(screen.getByTestId("instruction")).toHaveValue("Last millisecond edit")
+    })
+
+    it("U04: reports quota failure when session draft save rejects", async () => {
+      const state = paired()
+      state.api.writeSession = async () => {
+        throw new Error("QUOTA_BYTES exceeded")
+      }
+      renderPanel(state, FEATURED)
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Unsaved" } })
+      expect(await screen.findByTestId("submit-error")).toHaveTextContent("draftSaveFailed")
+    })
+
+    it("U07: stale search response and stale pagination response never overwrite newer query or corrupt cursor", async () => {
+      let resolveOldSearch!: (v: unknown) => void
+      let resolveOldPage2!: (v: unknown) => void
+      const state = paired({
+        recent: [
+          {
+            submissionId: "init-1",
+            title: "Initial",
+            sourceHost: "a.test",
+            captureMode: "selection",
+            status: "completed",
+            submittedAt: 1,
+            updatedAt: 1,
+            deepLink: "cognia://session/1",
+          },
+        ],
+        nextPageToken: "p2-init",
+      })
+      const base = clientFactory(state, FEATURED)
+      render(
+        <SidePanel
+          api={state.api}
+          now={() => 1_000}
+          makeClient={() =>
+            ({
+              ...base(),
+              list: async (opts: { query?: string; pageToken?: string } = {}) => {
+                if (opts.pageToken === "p2-init") {
+                  return new Promise((resolve) => {
+                    resolveOldPage2 = resolve
+                  })
+                }
+                if (opts.query === "alpha") {
+                  return new Promise((resolve) => {
+                    resolveOldSearch = resolve
+                  })
+                }
+                if (opts.query === "beta") {
+                  return {
+                    items: [
+                      {
+                        submissionId: "beta-1",
+                        title: "Beta result",
+                        sourceHost: "beta.test",
+                        captureMode: "selection",
+                        status: "completed",
+                        submittedAt: 2,
+                        updatedAt: 2,
+                        deepLink: "cognia://session/b",
+                      },
+                    ],
+                    nextPageToken: "p2-beta",
+                  }
+                }
+                return base().list(opts)
+              },
+            }) as never
+          }
+        />
+      )
+      await screen.findByText("Initial")
+      // Start slow Load More on initial list.
+      fireEvent.click(screen.getByTestId("recent-load-more"))
+      await waitFor(() => expect(resolveOldPage2).toBeDefined())
+
+      // Search "alpha" (slow), wait past debounce, then search "beta" (fast).
+      fireEvent.change(screen.getByTestId("recent-search"), { target: { value: "alpha" } })
+      await new Promise((resolve) => setTimeout(resolve, 340))
+      await waitFor(() => expect(resolveOldSearch).toBeDefined())
+
+      fireEvent.change(screen.getByTestId("recent-search"), { target: { value: "beta" } })
+      expect(await screen.findByText("Beta result")).toBeInTheDocument()
+
+      // Now BOTH stale "alpha" search and stale "p2-init" pagination arrive late!
+      await act(async () => {
+        resolveOldSearch({
+          items: [
+            {
+              submissionId: "alpha-1",
+              title: "Stale Alpha",
+              sourceHost: "alpha.test",
+              captureMode: "selection",
+              status: "completed",
+              submittedAt: 1,
+              updatedAt: 1,
+              deepLink: "cognia://session/a",
+            },
+          ],
+        })
+        resolveOldPage2({
+          items: [
+            {
+              submissionId: "old-p2",
+              title: "Stale Page 2",
+              sourceHost: "old.test",
+              captureMode: "selection",
+              status: "completed",
+              submittedAt: 1,
+              updatedAt: 1,
+              deepLink: "cognia://session/o",
+            },
+          ],
+          nextPageToken: undefined,
+        })
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      })
+
+      expect(screen.getByText("Beta result")).toBeInTheDocument()
+      expect(screen.queryByText("Stale Alpha")).toBeNull()
+      expect(screen.queryByText("Stale Page 2")).toBeNull()
+      // Beta's cursor was NOT corrupted by stale responses.
+      expect(screen.getByTestId("recent-load-more")).toBeEnabled()
+    })
+
+    it("U08: stopping a page-2 running task updates that row immediately and removes Stop", async () => {
+      const state = paired({
+        recent: [
+          {
+            submissionId: "p1-done",
+            title: "First page task",
+            sourceHost: "a.test",
+            captureMode: "selection",
+            status: "completed",
+            submittedAt: 2,
+            updatedAt: 2,
+            deepLink: "cognia://session/1",
+          },
+        ],
+        olderPage: [
+          {
+            submissionId: "p2-run",
+            title: "Second page running task",
+            sourceHost: "b.test",
+            captureMode: "selection",
+            status: "running",
+            submittedAt: 1,
+            updatedAt: 1,
+            deepLink: "cognia://session/2",
+          },
+        ],
+        nextPageToken: "page-2",
+      })
+      renderPanel(state, FEATURED)
+      fireEvent.click(await screen.findByTestId("recent-load-more"))
+      expect(await screen.findByText("Second page running task")).toBeInTheDocument()
+      const stopBtn = screen.getByTestId("recent-stop-p2-run")
+      expect(stopBtn).toBeEnabled()
+
+      fireEvent.click(stopBtn)
+      await waitFor(() => expect(state.cancelled).toEqual(["p2-run"]))
+      // Stop button disappears and row reflects cancelled status immediately!
+      await waitFor(() => expect(screen.queryByTestId("recent-stop-p2-run")).toBeNull())
+      expect(screen.getByText("statusCancelled")).toBeInTheDocument()
+    })
+
+    it("U12: late partial answer and late error never overwrite an already-displayed terminal answer", async () => {
+      let resolvePartial!: (v: unknown) => void
+      let resolveTerminal!: (v: unknown) => void
+      let call = 0
+      const state = paired({
+        recent: [
+          {
+            submissionId: "sub-ans",
+            title: "Live task",
+            sourceHost: "a.test",
+            captureMode: "selection",
+            status: "running",
+            submittedAt: 1,
+            updatedAt: 10,
+            deepLink: "cognia://session/ans",
+          },
+        ],
+      })
+      const base = clientFactory(state, FEATURED)
+      render(
+        <SidePanel
+          api={state.api}
+          now={() => 1_000}
+          makeClient={() =>
+            ({
+              ...base(),
+              result: async () => {
+                call++
+                if (call === 1) {
+                  return new Promise((resolve) => {
+                    resolvePartial = resolve
+                  })
+                }
+                return new Promise((resolve) => {
+                  resolveTerminal = resolve
+                })
+              },
+            }) as never
+          }
+        />
+      )
+      // Expand while running -> starts slow partial read (call #1).
+      fireEvent.click(await screen.findByTestId("recent-answer-toggle-sub-ans"))
+      await waitFor(() => expect(call).toBe(1))
+
+      // Host moves task to completed -> statusHint refreshes list -> triggers call #2.
+      state.recent = [
+        {
+          ...state.recent[0]!,
+          status: "completed",
+          updatedAt: 20,
+        },
+      ]
+      await act(async () => {
+        await state.api.writeSession(SESSION_KEYS.statusHint, 2_000)
+      })
+      await waitFor(() => expect(call).toBe(2))
+
+      // Terminal answer (call #2) arrives FIRST.
+      await act(async () => {
+        resolveTerminal({
+          submissionId: "sub-ans",
+          sessionId: "session-1",
+          status: "completed",
+          updatedAt: 20,
+          answeredAt: 20,
+          deepLink: "cognia://session/ans",
+          text: "Final verified answer",
+        })
+      })
+      expect(await screen.findByTestId("recent-answer-sub-ans")).toHaveTextContent(
+        "Final verified answer"
+      )
+
+      // Now stale partial answer (call #1) arrives LATE -> MUST NOT overwrite terminal answer!
+      await act(async () => {
+        resolvePartial({
+          submissionId: "sub-ans",
+          sessionId: "session-1",
+          status: "running",
+          updatedAt: 10,
+          answeredAt: 10,
+          deepLink: "cognia://session/ans",
+          text: "Old partial snippet",
+        })
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      })
+      expect(screen.getByTestId("recent-answer-sub-ans")).toHaveTextContent("Final verified answer")
+      expect(screen.getByTestId("recent-answer-sub-ans")).not.toHaveTextContent(
+        "Old partial snippet"
+      )
+    })
+  })
 })

@@ -1,5 +1,5 @@
-import { useRef, useState, type PointerEvent } from "react"
-import { Button } from "@cognia/plugin-ui"
+import { useRef, useState, type KeyboardEvent, type PointerEvent } from "react"
+import { Button, Input, Label } from "@cognia/plugin-ui"
 
 import type { BrowserApi } from "@ext/src/lib/browser-api"
 import { regionInImagePixels } from "@ext/src/lib/panel/screenshots"
@@ -14,18 +14,39 @@ export interface RegionCropperProps {
 }
 
 type Drag = { x: number; y: number; width: number; height: number }
+/** Normalized percentage bounds (0..100) for keyboard/numeric editing (U15). */
+type PctRect = { left: number; top: number; width: number; height: number }
+
+const clampPct = (value: number, min: number, max: number) =>
+  Math.min(max, Math.max(min, Math.round(value)))
 
 /**
- * Pick a region of a visible-area screenshot by dragging over it (ADR-0228 §3).
+ * Pick a region of a visible-area screenshot by dragging over it or using the
+ * keyboard (ADR-0228 §3, U15).
  *
  * The drag is measured on the scaled-down preview and mapped to the capture's
  * own pixels, so the crop is exact at any panel width and device pixel ratio.
- * Someone not using a pointer gets the whole capture by confirming without a drag.
+ * Keyboard users can adjust bounds with arrow keys / Shift+arrows on the
+ * preview, type exact percentages, or choose the explicit whole-image button.
  */
 export function RegionCropper({ api, src, onCancel, onConfirm }: RegionCropperProps) {
   const imageRef = useRef<HTMLImageElement | null>(null)
   const [drag, setDrag] = useState<Drag | null>(null)
+  const [pct, setPct] = useState<PctRect | null>(null)
   const [dragging, setDragging] = useState(false)
+
+  const dimensions = () => {
+    const image = imageRef.current
+    const natural = {
+      width: image?.naturalWidth || 1,
+      height: image?.naturalHeight || 1,
+    }
+    const shown = {
+      width: image?.clientWidth || natural.width,
+      height: image?.clientHeight || natural.height,
+    }
+    return { natural, shown }
+  }
 
   const point = (event: PointerEvent<HTMLDivElement>) => {
     const bounds = event.currentTarget.getBoundingClientRect()
@@ -35,16 +56,27 @@ export function RegionCropper({ api, src, onCancel, onConfirm }: RegionCropperPr
     }
   }
 
+  const confirmWhole = () => {
+    const { natural } = dimensions()
+    onConfirm({ x: 0, y: 0, width: natural.width, height: natural.height })
+  }
+
   const confirm = () => {
-    const image = imageRef.current
-    if (!image) return
-    const natural = {
-      width: image.naturalWidth || 1,
-      height: image.naturalHeight || 1,
-    }
-    const shown = {
-      width: image.clientWidth || natural.width,
-      height: image.clientHeight || natural.height,
+    if (!imageRef.current) return
+    const { natural, shown } = dimensions()
+    if (pct) {
+      const x = Math.round((pct.left / 100) * natural.width)
+      const y = Math.round((pct.top / 100) * natural.height)
+      const width = Math.max(
+        1,
+        Math.min(natural.width - x, Math.round((pct.width / 100) * natural.width))
+      )
+      const height = Math.max(
+        1,
+        Math.min(natural.height - y, Math.round((pct.height / 100) * natural.height))
+      )
+      onConfirm({ x, y, width, height })
+      return
     }
     const chosen = drag && Math.abs(drag.width) >= 4 && Math.abs(drag.height) >= 4 ? drag : null
     onConfirm(
@@ -54,7 +86,77 @@ export function RegionCropper({ api, src, onCancel, onConfirm }: RegionCropperPr
     )
   }
 
-  const box = drag
+  const currentPct = (): PctRect => {
+    if (pct) return pct
+    if (drag && Math.abs(drag.width) >= 4 && Math.abs(drag.height) >= 4) {
+      const { shown } = dimensions()
+      const left = (Math.min(drag.x, drag.x + drag.width) / (shown.width || 1)) * 100
+      const top = (Math.min(drag.y, drag.y + drag.height) / (shown.height || 1)) * 100
+      const width = (Math.abs(drag.width) / (shown.width || 1)) * 100
+      const height = (Math.abs(drag.height) / (shown.height || 1)) * 100
+      return {
+        left: clampPct(left, 0, 99),
+        top: clampPct(top, 0, 99),
+        width: clampPct(width, 1, 100 - clampPct(left, 0, 99)),
+        height: clampPct(height, 1, 100 - clampPct(top, 0, 99)),
+      }
+    }
+    return { left: 0, top: 0, width: 100, height: 100 }
+  }
+
+  const updatePct = (patch: Partial<PctRect>) => {
+    const base = currentPct()
+    const left = clampPct(patch.left ?? base.left, 0, 99)
+    const top = clampPct(patch.top ?? base.top, 0, 99)
+    const width = clampPct(patch.width ?? base.width, 1, 100 - left)
+    const height = clampPct(patch.height ?? base.height, 1, 100 - top)
+    setDrag(null)
+    setPct({ left, top, width, height })
+  }
+
+  const onSurfaceKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Enter") {
+      event.preventDefault()
+      confirm()
+      return
+    }
+    if (event.key === "Escape") {
+      event.preventDefault()
+      onCancel()
+      return
+    }
+    const step = event.altKey ? 1 : 5
+    const delta: readonly [number, number] | null =
+      event.key === "ArrowLeft"
+        ? [-step, 0]
+        : event.key === "ArrowRight"
+          ? [step, 0]
+          : event.key === "ArrowUp"
+            ? [0, -step]
+            : event.key === "ArrowDown"
+              ? [0, step]
+              : null
+    if (!delta) return
+    event.preventDefault()
+    const [dx, dy] = delta
+    // First keyboard arrow starts from a visible centered 50%×50% crop box so
+    // moving immediately produces a sub-region instead of being pinned at 100%.
+    const base = pct ?? (drag ? currentPct() : { left: 25, top: 25, width: 50, height: 50 })
+    if (event.shiftKey) {
+      updatePct({
+        left: base.left,
+        top: base.top,
+        width: base.width + dx,
+        height: base.height + dy,
+      })
+    } else {
+      const nextLeft = clampPct(base.left + dx, 0, 100 - base.width)
+      const nextTop = clampPct(base.top + dy, 0, 100 - base.height)
+      updatePct({ left: nextLeft, top: nextTop, width: base.width, height: base.height })
+    }
+  }
+
+  const dragBox = drag
     ? {
         left: Math.min(drag.x, drag.x + drag.width),
         top: Math.min(drag.y, drag.y + drag.height),
@@ -62,15 +164,21 @@ export function RegionCropper({ api, src, onCancel, onConfirm }: RegionCropperPr
         height: Math.abs(drag.height),
       }
     : null
+  const fields = currentPct()
 
   return (
     <div className="space-y-2" data-testid="region-cropper">
       <p className="text-[11px] text-muted-foreground">{api.message("attachRegionHint")}</p>
       <div
-        className="relative cursor-crosshair touch-none select-none overflow-hidden rounded-control border border-border"
+        role="application"
+        tabIndex={0}
+        aria-label={api.message("attachRegionSurface")}
+        className="relative cursor-crosshair touch-none select-none overflow-hidden rounded-control border border-border focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+        onKeyDown={onSurfaceKeyDown}
         onPointerDown={(event) => {
           event.currentTarget.setPointerCapture?.(event.pointerId)
           const start = point(event)
+          setPct(null)
           setDrag({ ...start, width: 0, height: 0 })
           setDragging(true)
         }}
@@ -97,22 +205,98 @@ export function RegionCropper({ api, src, onCancel, onConfirm }: RegionCropperPr
           className="block w-full"
           draggable={false}
         />
-        {box ? (
+        {pct ? (
           <div
             className="pointer-events-none absolute border-2 border-primary bg-primary/10"
             style={{
-              left: box.left,
-              top: box.top,
-              width: box.width,
-              height: box.height,
+              left: `${pct.left}%`,
+              top: `${pct.top}%`,
+              width: `${pct.width}%`,
+              height: `${pct.height}%`,
+            }}
+            data-testid="region-box"
+          />
+        ) : dragBox ? (
+          <div
+            className="pointer-events-none absolute border-2 border-primary bg-primary/10"
+            style={{
+              left: dragBox.left,
+              top: dragBox.top,
+              width: dragBox.width,
+              height: dragBox.height,
             }}
             data-testid="region-box"
           />
         ) : null}
       </div>
-      <div className="flex gap-2">
+      <div className="grid grid-cols-4 gap-1.5" data-testid="region-bounds">
+        <div className="space-y-0.5">
+          <Label htmlFor="cognia-region-x" className="text-[10px] text-muted-foreground">
+            {api.message("attachRegionLeft")}
+          </Label>
+          <Input
+            id="cognia-region-x"
+            type="number"
+            min={0}
+            max={99}
+            value={fields.left}
+            onChange={(event) => updatePct({ left: Number(event.target.value) })}
+            className="h-6 px-1.5 text-[11px]"
+            data-testid="region-x"
+          />
+        </div>
+        <div className="space-y-0.5">
+          <Label htmlFor="cognia-region-y" className="text-[10px] text-muted-foreground">
+            {api.message("attachRegionTop")}
+          </Label>
+          <Input
+            id="cognia-region-y"
+            type="number"
+            min={0}
+            max={99}
+            value={fields.top}
+            onChange={(event) => updatePct({ top: Number(event.target.value) })}
+            className="h-6 px-1.5 text-[11px]"
+            data-testid="region-y"
+          />
+        </div>
+        <div className="space-y-0.5">
+          <Label htmlFor="cognia-region-w" className="text-[10px] text-muted-foreground">
+            {api.message("attachRegionWidth")}
+          </Label>
+          <Input
+            id="cognia-region-w"
+            type="number"
+            min={1}
+            max={100 - fields.left}
+            value={fields.width}
+            onChange={(event) => updatePct({ width: Number(event.target.value) })}
+            className="h-6 px-1.5 text-[11px]"
+            data-testid="region-w"
+          />
+        </div>
+        <div className="space-y-0.5">
+          <Label htmlFor="cognia-region-h" className="text-[10px] text-muted-foreground">
+            {api.message("attachRegionHeight")}
+          </Label>
+          <Input
+            id="cognia-region-h"
+            type="number"
+            min={1}
+            max={100 - fields.top}
+            value={fields.height}
+            onChange={(event) => updatePct({ height: Number(event.target.value) })}
+            className="h-6 px-1.5 text-[11px]"
+            data-testid="region-h"
+          />
+        </div>
+      </div>
+      <div className="flex flex-wrap gap-2">
         <Button size="sm" onClick={confirm} data-testid="region-confirm">
           {api.message("attachRegionConfirm")}
+        </Button>
+        <Button size="sm" variant="outline" onClick={confirmWhole} data-testid="region-whole">
+          {api.message("attachRegionWhole")}
         </Button>
         <Button size="sm" variant="ghost" onClick={onCancel} data-testid="region-cancel">
           {api.message("cancel")}

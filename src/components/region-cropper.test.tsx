@@ -76,4 +76,40 @@ describe("RegionCropper", () => {
     fireEvent.click(screen.getByTestId("region-cancel"))
     expect(onCancel).toHaveBeenCalled()
   })
+
+  it("supports keyboard-only cropping via arrow keys, numeric bounds, and whole-image button (U15)", () => {
+    const { surface, onConfirm } = setup()
+    // Arrow keys move/resize from centered 50%x50% box, Enter confirms exact pixel rect.
+    fireEvent.keyDown(surface, { key: "ArrowRight" }) // left: 30, top: 25, w: 50, h: 50
+    fireEvent.keyDown(surface, { key: "ArrowDown", shiftKey: true }) // h: 55
+    fireEvent.keyDown(surface, { key: "Enter" })
+    expect(onConfirm).toHaveBeenLastCalledWith({
+      x: 240,
+      y: 100,
+      width: 400,
+      height: 220,
+    })
+
+    // Numeric percentage inputs define exact bounds without a pointer.
+    fireEvent.change(screen.getByTestId("region-x"), { target: { value: "10" } })
+    fireEvent.change(screen.getByTestId("region-y"), { target: { value: "25" } })
+    fireEvent.change(screen.getByTestId("region-w"), { target: { value: "50" } })
+    fireEvent.change(screen.getByTestId("region-h"), { target: { value: "50" } })
+    fireEvent.click(screen.getByTestId("region-confirm"))
+    expect(onConfirm).toHaveBeenLastCalledWith({
+      x: 80,
+      y: 100,
+      width: 400,
+      height: 200,
+    })
+
+    // Explicit whole-image button selects full capture regardless of prior crop.
+    fireEvent.click(screen.getByTestId("region-whole"))
+    expect(onConfirm).toHaveBeenLastCalledWith({
+      x: 0,
+      y: 0,
+      width: 800,
+      height: 400,
+    })
+  })
 })

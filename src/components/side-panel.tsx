@@ -7,11 +7,13 @@ import type {
   BrowserImageContextV1,
   BrowserLinkContextV1,
   BrowserPageContextV1,
+  BrowserSubmissionStatus,
 } from "@cognia/companion-client"
 import {
   BROWSER_ATTACHMENT_MEDIA_TYPES,
   BROWSER_CONTEXT_LIMITS,
   companionRetryAfterMs,
+  isTerminalBrowserSubmissionStatus,
   resolveBrowserContextLimits,
 } from "@cognia/companion-client"
 import {
@@ -126,11 +128,19 @@ import {
 import { sanitizeEdits } from "@ext/src/lib/inspect/style-edits"
 import { textChangesMarkdown, type TextChange } from "@ext/src/lib/inspect/text-edits"
 import { annotationsMarkdown, type Shape } from "@ext/src/lib/panel/annotations"
-import { isEmptyDraft, parseDraft, type PanelDraft } from "@ext/src/lib/panel/drafts"
+import {
+  isEmptyDraft,
+  mergeDraftWithEdits,
+  parseDraft,
+  parseDraftEdits,
+  type DraftEdits,
+  type PanelDraft,
+} from "@ext/src/lib/panel/drafts"
 import {
   buildPageContext,
   checkPages,
   contextContentBytes,
+  editableText,
   toCapturedPage,
   withoutUnsupported,
 } from "@ext/src/lib/panel/page-context"
@@ -456,6 +466,31 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
   const capturedRef = useRef<CapturedPage | null>(null)
   const portRef = useRef<PanelPort | null>(null)
   const queryRef = useRef("")
+  /** Bumped on every search query change or connection reset (U07). */
+  const queryEpochRef = useRef(0)
+  /** Bumped on every first-page list request so stale responses never overwrite newer ones (U07). */
+  const firstPageSeqRef = useRef(0)
+  /** Bumped on every loadMore or query/connection change so stale pages never mix in (U07). */
+  const loadMoreSeqRef = useRef(0)
+  /** Terminal statuses confirmed via Stop/cancel on this connection so stale polls never revert them (U08). */
+  const confirmedTerminalRef = useRef<
+    Map<string, { status: BrowserSubmissionStatus; updatedAt: number }>
+  >(new Map())
+  /** Per-submission answer version metadata so stale partial/error reads never overwrite terminal answers (U12). */
+  const answerMetaRef = useRef<
+    Map<
+      string,
+      {
+        connectionEpoch: number
+        generation: number
+        terminal: boolean
+        updatedAt: number
+        answeredAt: number
+        hasAnswer: boolean
+      }
+    >
+  >(new Map())
+  const answerSeqRef = useRef(0)
   const instructionRef = useRef<HTMLTextAreaElement | null>(null)
   // The `updatedAt` each expanded answer was last fetched at, so a poll
   // re-reads a running task's answer only when it has moved.
@@ -463,6 +498,8 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
   // Earliest time the next poll may run, when the Host asked for a pause.
   const pollNotBeforeRef = useRef(0)
   const draftRestoredRef = useRef(false)
+  const [draftHydrated, setDraftHydrated] = useState(false)
+  const draftRevRef = useRef(0)
   const pendingSubmissionRef = useRef<PendingSubmission | null>(null)
   const pendingLoadRef = useRef<Promise<void>>(Promise.resolve())
   // Ids already asked about, so an answered row is not re-fetched every poll —
@@ -791,6 +828,12 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
 
   const enterLocalMode = useCallback(async () => {
     connectionEpochRef.current += 1
+    queryEpochRef.current += 1
+    firstPageSeqRef.current += 1
+    loadMoreSeqRef.current += 1
+    confirmedTerminalRef.current.clear()
+    answerMetaRef.current.clear()
+    setLoadingMore(false)
     setSubmitting(false)
     setUploadProgress({})
     offerCaptureAccess(null)
@@ -811,6 +854,12 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
 
   const connectHost = useCallback(async () => {
     connectionEpochRef.current += 1
+    queryEpochRef.current += 1
+    firstPageSeqRef.current += 1
+    loadMoreSeqRef.current += 1
+    confirmedTerminalRef.current.clear()
+    answerMetaRef.current.clear()
+    setLoadingMore(false)
     setSubmitting(false)
     setUploadProgress({})
     offerCaptureAccess(null)
@@ -1333,29 +1382,71 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     }
   }, [ready, api, consumeCaptureRequest])
 
-  /** The recent list's first page, filtered by the search when there is one. */
-  const listFirstPage = useCallback(async () => {
-    const search = queryRef.current.trim()
-    return clientRef.current?.list(search ? { query: search } : {})
-  }, [])
+  /** Keep any locally confirmed terminal Stop status monotonic against stale polls (U08). */
+  const reconcileStatuses = useCallback(
+    (items: BrowserContextSubmissionSummaryV1[]): BrowserContextSubmissionSummaryV1[] => {
+      if (confirmedTerminalRef.current.size === 0) return items
+      return items.map((entry) => {
+        const confirmed = confirmedTerminalRef.current.get(entry.submissionId)
+        if (!confirmed) return entry
+        if (
+          isTerminalBrowserSubmissionStatus(entry.status) &&
+          entry.updatedAt >= confirmed.updatedAt
+        ) {
+          confirmedTerminalRef.current.set(entry.submissionId, {
+            status: entry.status,
+            updatedAt: entry.updatedAt,
+          })
+          return entry
+        }
+        return {
+          ...entry,
+          status: confirmed.status,
+          updatedAt: Math.max(entry.updatedAt, confirmed.updatedAt),
+        }
+      })
+    },
+    []
+  )
+
   const olderCountRef = useRef(0)
   useEffect(() => {
     olderCountRef.current = olderItems.length
   }, [olderItems])
 
   const refreshRecent = useCallback(async () => {
-    const page = await listFirstPage().catch(() => undefined)
-    if (!page) return
-    setState((current) => (current.kind === "ready" ? { ...current, recent: page.items } : current))
+    const sentClient = clientRef.current
+    if (!sentClient) return
+    const sentConn = connectionEpochRef.current
+    const sentQueryEpoch = queryEpochRef.current
+    const seq = ++firstPageSeqRef.current
+    const search = queryRef.current.trim()
+    const page = await sentClient.list(search ? { query: search } : {}).catch(() => undefined)
+    if (
+      !page ||
+      connectionEpochRef.current !== sentConn ||
+      clientRef.current !== sentClient ||
+      queryEpochRef.current !== sentQueryEpoch ||
+      firstPageSeqRef.current !== seq
+    ) {
+      return
+    }
+    const items = reconcileStatuses(page.items)
+    setState((current) => (current.kind === "ready" ? { ...current, recent: items } : current))
     if (olderCountRef.current === 0) setNextPageToken(page.nextPageToken)
-  }, [listFirstPage])
+  }, [reconcileStatuses])
 
-  // The search: a new query starts the list over from its first page.
+  // The search: a new query starts the list over from its first page and
+  // invalidates any in-flight first-page or pagination responses (U07).
   useEffect(() => {
     if (state.kind !== "ready") return
     const timer = setTimeout(() => {
       if (queryRef.current === query) return
       queryRef.current = query
+      queryEpochRef.current += 1
+      firstPageSeqRef.current += 1
+      loadMoreSeqRef.current += 1
+      setLoadingMore(false)
       setOlderItems([])
       olderCountRef.current = 0
       setNextPageToken(undefined)
@@ -1365,24 +1456,48 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
   }, [query, state.kind, refreshRecent])
 
   const loadMore = useCallback(async () => {
-    if (!nextPageToken) return
+    const sentClient = clientRef.current
+    if (!nextPageToken || !sentClient) return
+    const sentConn = connectionEpochRef.current
+    const sentQueryEpoch = queryEpochRef.current
+    const seq = ++loadMoreSeqRef.current
+    const token = nextPageToken
+    const search = queryRef.current.trim()
     setLoadingMore(true)
     try {
-      const search = queryRef.current.trim()
-      const page = await clientRef.current?.list({
-        pageToken: nextPageToken,
+      const page = await sentClient.list({
+        pageToken: token,
         ...(search ? { query: search } : {}),
       })
-      if (page) {
-        setOlderItems((current) => [...current, ...page.items])
-        setNextPageToken(page.nextPageToken)
+      if (
+        connectionEpochRef.current !== sentConn ||
+        clientRef.current !== sentClient ||
+        queryEpochRef.current !== sentQueryEpoch ||
+        loadMoreSeqRef.current !== seq
+      ) {
+        return
       }
+      const items = reconcileStatuses(page.items)
+      setOlderItems((current) => {
+        const seen = new Set(current.map((entry) => entry.submissionId))
+        return [...current, ...items.filter((entry) => !seen.has(entry.submissionId))]
+      })
+      setNextPageToken(page.nextPageToken)
     } catch {
-      setSubmitError(api.message("recentLoadFailed"))
+      if (
+        connectionEpochRef.current === sentConn &&
+        clientRef.current === sentClient &&
+        queryEpochRef.current === sentQueryEpoch &&
+        loadMoreSeqRef.current === seq
+      ) {
+        setSubmitError(api.message("recentLoadFailed"))
+      }
     } finally {
-      setLoadingMore(false)
+      if (connectionEpochRef.current === sentConn && loadMoreSeqRef.current === seq) {
+        setLoadingMore(false)
+      }
     }
-  }, [api, nextPageToken])
+  }, [api, nextPageToken, reconcileStatuses])
 
   // Hold a port to the worker while the panel is open: it stops polling on
   // its alarm and skips notifications the panel is already showing.
@@ -1492,10 +1607,24 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
         return
       }
       try {
-        const page = await listFirstPage()
-        if (page && !stopped) {
+        const sentClient = clientRef.current
+        if (!sentClient) return
+        const sentConn = connectionEpochRef.current
+        const sentQueryEpoch = queryEpochRef.current
+        const seq = ++firstPageSeqRef.current
+        const search = queryRef.current.trim()
+        const page = await sentClient.list(search ? { query: search } : {})
+        if (
+          page &&
+          !stopped &&
+          connectionEpochRef.current === sentConn &&
+          clientRef.current === sentClient &&
+          queryEpochRef.current === sentQueryEpoch &&
+          firstPageSeqRef.current === seq
+        ) {
+          const items = reconcileStatuses(page.items)
           setState((current) =>
-            current.kind === "ready" ? { ...current, recent: page.items } : current
+            current.kind === "ready" ? { ...current, recent: items } : current
           )
           if (olderCountRef.current === 0) setNextPageToken(page.nextPageToken)
           // The Host says, in one string, whether anything the capability
@@ -1504,15 +1633,14 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
           // palette every three seconds for a thing that changes when the user
           // does something.
           if (page.capabilityRevision && page.capabilityRevision !== revisionRef.current) {
-            // The ref advances only once the new capability is actually in
-            // hand. Marking it seen up front meant a single transient failure
-            // — a throw the outer catch swallows, an incompatible answer, a
-            // teardown mid-flight — left the panel matching a revision whose
-            // content it never received, so no later tick ever retried and the
-            // targets and palette stayed stale until the Host moved again for
-            // an unrelated reason.
-            const refreshed = await clientRef.current?.capability(preferredModeRef.current)
-            if (refreshed && isCompatible(refreshed) && !stopped) {
+            const refreshed = await sentClient.capability(preferredModeRef.current)
+            if (
+              refreshed &&
+              isCompatible(refreshed) &&
+              !stopped &&
+              connectionEpochRef.current === sentConn &&
+              clientRef.current === sentClient
+            ) {
               revisionRef.current = page.capabilityRevision
               applyAppearance(document.documentElement, refreshed.appearance)
               void api.write(STORAGE_KEYS.appearance, refreshed.appearance)
@@ -1542,7 +1670,76 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
       stopped = true
       if (timer) clearTimeout(timer)
     }
-  }, [state.kind, pollMs, api, listFirstPage])
+  }, [state.kind, pollMs, api, reconcileStatuses])
+
+  /**
+   * Fetch one task's answer and merge monotonically by submission id,
+   * connection epoch, and response generation (U12). Once a terminal answer is
+   * displayed, neither a late partial read nor a late error can overwrite it.
+   */
+  const fetchAnswer = useCallback(
+    (submissionId: string, options: { allowEmptyFallback: boolean }) => {
+      const sentClient = clientRef.current
+      if (!sentClient) return
+      const sentConn = connectionEpochRef.current
+      const generation = ++answerSeqRef.current
+      void sentClient
+        .result(submissionId)
+        .then((detail) => {
+          if (connectionEpochRef.current !== sentConn || clientRef.current !== sentClient) return
+          const prev = answerMetaRef.current.get(submissionId)
+          const isTerminal = isTerminalBrowserSubmissionStatus(detail.status)
+          const updatedAt = detail.updatedAt ?? 0
+          const answeredAt = detail.answeredAt ?? 0
+          const hasAnswer = Boolean(detail.text)
+          if (prev && prev.connectionEpoch === sentConn) {
+            // Once terminal, never regress to a non-terminal partial read.
+            if (prev.terminal && !isTerminal) return
+            // Once a terminal answer is shown, ignore older or empty terminal reads.
+            if (prev.terminal && isTerminal && prev.hasAnswer) {
+              const newer =
+                updatedAt > prev.updatedAt ||
+                answeredAt > prev.answeredAt ||
+                (generation > prev.generation && updatedAt >= prev.updatedAt && hasAnswer)
+              if (!newer || !hasAnswer) return
+            }
+            // Among non-terminal partial reads, keep only monotonic progress.
+            if (!prev.terminal && !isTerminal) {
+              if (generation < prev.generation || updatedAt < prev.updatedAt) return
+            }
+          }
+          answerMetaRef.current.set(submissionId, {
+            connectionEpoch: sentConn,
+            generation: Math.max(generation, prev?.generation ?? 0),
+            terminal: isTerminal || Boolean(prev?.terminal && prev.connectionEpoch === sentConn),
+            updatedAt: Math.max(updatedAt, prev?.updatedAt ?? 0),
+            answeredAt: Math.max(answeredAt, prev?.answeredAt ?? 0),
+            hasAnswer: hasAnswer || Boolean(prev?.hasAnswer && prev.connectionEpoch === sentConn),
+          })
+          setAnswers((current) => ({
+            ...current,
+            [submissionId]: { text: detail.text, truncated: detail.truncated },
+          }))
+        })
+        .catch(() => {
+          if (connectionEpochRef.current !== sentConn || clientRef.current !== sentClient) return
+          const prev = answerMetaRef.current.get(submissionId)
+          if (
+            prev &&
+            prev.connectionEpoch === sentConn &&
+            (prev.terminal || prev.hasAnswer || generation < prev.generation)
+          ) {
+            return
+          }
+          if (options.allowEmptyFallback) {
+            setAnswers((current) =>
+              current[submissionId]?.text ? current : { ...current, [submissionId]: {} }
+            )
+          }
+        })
+    },
+    []
+  )
 
   /**
    * Show or hide one task's answer, fetching it the first time.
@@ -1562,21 +1759,9 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
       if (expanded.includes(submissionId)) return
       answerFetchedAtRef.current[submissionId] =
         recent.find((item) => item.submissionId === submissionId)?.updatedAt ?? 0
-      void clientRef.current
-        ?.result(submissionId)
-        .then((detail) => {
-          setAnswers((current) => ({
-            ...current,
-            [submissionId]: { text: detail.text, truncated: detail.truncated },
-          }))
-        })
-        .catch(() => {
-          // The row stays expanded and shows "no answer yet", which is what an
-          // unreadable result and an unwritten one look like from here.
-          setAnswers((current) => ({ ...current, [submissionId]: {} }))
-        })
+      fetchAnswer(submissionId, { allowEmptyFallback: true })
     },
-    [expanded, recent]
+    [expanded, fetchAnswer, recent]
   )
 
   // Keep an open answer live: when a polled row moves, re-read its answer.
@@ -1588,40 +1773,65 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
       const fetchedAt = answerFetchedAtRef.current[submissionId] ?? 0
       if (row.updatedAt <= fetchedAt) continue
       answerFetchedAtRef.current[submissionId] = row.updatedAt
-      void clientRef.current
-        ?.result(submissionId)
-        .then((detail) => {
-          setAnswers((current) => ({
-            ...current,
-            [submissionId]: { text: detail.text, truncated: detail.truncated },
-          }))
-        })
-        .catch(() => undefined)
+      fetchAnswer(submissionId, { allowEmptyFallback: false })
     }
-  }, [expanded, recent])
+  }, [expanded, fetchAnswer, recent])
 
   /**
-   * Stop one task.
+   * Stop one task on any loaded page (U08).
    *
-   * The Host's refusal codes matter here more than usual: "another device is
-   * driving this" is not a failure, it is a different place to press the
-   * button, and saying "could not be stopped" would send somebody looking for
-   * a fault that is not there.
+   * Updates the row in both page 1 and loaded older pages directly from the
+   * cancel receipt (or single-item re-read fallback), keeping confirmed
+   * terminal status monotonic against stale polls and preserving error feedback
+   * on rejection or timeout.
    */
   const stopTask = useCallback(
     async (submissionId: string) => {
+      const sentClient = clientRef.current
+      if (!sentClient) return
+      const sentConn = connectionEpochRef.current
       setStopping(submissionId)
       setSubmitError(null)
       try {
-        await clientRef.current?.cancel(submissionId)
+        const receipt = await sentClient.cancel(submissionId)
+        if (connectionEpochRef.current !== sentConn || clientRef.current !== sentClient) return
+        const resolved = receipt?.status
+          ? receipt
+          : await sentClient.get(submissionId).catch(() => null)
+        if (connectionEpochRef.current !== sentConn || clientRef.current !== sentClient) return
+        if (resolved?.status) {
+          const nextStatus = resolved.status
+          const nextUpdatedAt = resolved.updatedAt ?? now()
+          if (isTerminalBrowserSubmissionStatus(nextStatus)) {
+            confirmedTerminalRef.current.set(submissionId, {
+              status: nextStatus,
+              updatedAt: nextUpdatedAt,
+            })
+          }
+          const patchRows = (items: BrowserContextSubmissionSummaryV1[]) =>
+            items.map((entry) =>
+              entry.submissionId === submissionId
+                ? {
+                    ...entry,
+                    status: nextStatus,
+                    updatedAt: Math.max(entry.updatedAt, nextUpdatedAt),
+                  }
+                : entry
+            )
+          setState((current) =>
+            current.kind === "ready" ? { ...current, recent: patchRows(current.recent) } : current
+          )
+          setOlderItems((current) => patchRows(current))
+        }
         await refreshRecent()
       } catch (error) {
+        if (connectionEpochRef.current !== sentConn || clientRef.current !== sentClient) return
         setSubmitError(stopFailureMessage((error as { code?: string })?.code, api.message))
       } finally {
-        setStopping(null)
+        if (connectionEpochRef.current === sentConn) setStopping(null)
       }
     },
-    [api, refreshRecent]
+    [api, now, refreshRecent]
   )
 
   const finalizePairing = useCallback(
@@ -1862,7 +2072,12 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
             return next
           })
           setDesignDiff((current) => (current === sentDesignDiff ? null : current))
-          if (settled) void api.removeSession([SESSION_KEYS.draft]).catch(() => undefined)
+          if (settled) {
+            draftRevRef.current += 1
+            void api
+              .removeSession([SESSION_KEYS.draft, SESSION_KEYS.draftEdits])
+              .catch(() => undefined)
+          }
           setState((current) =>
             current.kind === "ready" && current.captured === sentCapture
               ? { ...current, captured: null }
@@ -1873,20 +2088,14 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
         void api.write(STORAGE_KEYS.lastWorkspaceId, workspaceId).catch(() => undefined)
         await clearPendingSubmission(accepted)
         if (!isConnectionCurrent()) return
-        const [page, capability] = await Promise.all([
-          listFirstPage().catch(() => undefined),
+        const [, capability] = await Promise.all([
+          refreshRecent(),
           sentClient.capability(preferredModeRef.current).catch(() => undefined),
         ])
         if (!isConnectionCurrent()) return
-        setState((current) =>
-          current.kind === "ready"
-            ? {
-                ...current,
-                ...(page ? { recent: page.items } : {}),
-                ...(capability && isCompatible(capability) ? { capability } : {}),
-              }
-            : current
-        )
+        if (capability && isCompatible(capability)) {
+          setState((current) => (current.kind === "ready" ? { ...current, capability } : current))
+        }
       }
 
       // Wait for any initial pendingSubmission storage read so a quick retry
@@ -2075,7 +2284,6 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     includeFullUrl,
     insights,
     instruction,
-    listFirstPage,
     measurements,
     mocks,
     now,
@@ -2142,42 +2350,115 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     if (!ready || draftRestoredRef.current) return
     draftRestoredRef.current = true
     let cancelled = false
-    void api
-      .readSession<unknown>(SESSION_KEYS.draft)
-      .then((stored) => {
-        const draft = parseDraft(stored, now())
-        if (cancelled || !draft || isEmptyDraft(draft)) return
-        setState((current) =>
-          (current.kind === "ready" || current.kind === "local") && !current.captured
-            ? { ...current, captured: draft.captured }
-            : current
+    void Promise.all([
+      api.readSession<unknown>(SESSION_KEYS.draft).catch(() => null),
+      api.readSession<unknown>(SESSION_KEYS.draftEdits).catch(() => null),
+    ])
+      .then(([storedDraft, storedEdits]) => {
+        if (cancelled) return
+        const draft = mergeDraftWithEdits(
+          parseDraft(storedDraft, now()),
+          parseDraftEdits(storedEdits, now())
         )
-        setExtraPages(draft.extraPages)
-        setScope(draft.scope)
-        setInstruction((current) => current || draft.instruction)
-        if (draft.workspaceId) setWorkspaceId(draft.workspaceId)
-        if (draft.targetId) setPreferredTargetId(draft.targetId)
-        setTargetParams(draft.targetParams)
-        setIncludeFullUrl(draft.includeFullUrl)
-        setDroppedAttachments(draft.droppedAttachments)
-        setPicks(draft.picks)
-        setMeasurements(draft.measurements)
-        setTextChanges(draft.textChanges)
-        setDevReport(draft.devReport)
-        setInsights(draft.insights)
+        if (draft && !isEmptyDraft(draft)) {
+          draftRevRef.current = Math.max(draftRevRef.current, draft.rev ?? 0)
+          setState((current) =>
+            (current.kind === "ready" || current.kind === "local") && !current.captured
+              ? { ...current, captured: draft.captured }
+              : current
+          )
+          setExtraPages(draft.extraPages)
+          setScope(draft.scope)
+          setInstruction((current) => current || draft.instruction)
+          if (draft.workspaceId) setWorkspaceId(draft.workspaceId)
+          if (draft.targetId) setPreferredTargetId(draft.targetId)
+          setTargetParams(draft.targetParams)
+          setIncludeFullUrl(draft.includeFullUrl)
+          setDroppedAttachments(draft.droppedAttachments)
+          setPicks(draft.picks)
+          setMeasurements(draft.measurements)
+          setTextChanges(draft.textChanges)
+          setDevReport(draft.devReport)
+          setInsights(draft.insights)
+        }
       })
-      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) setDraftHydrated(true)
+      })
     return () => {
       cancelled = true
     }
   }, [api, ready, now])
 
-  // Keep the draft as it changes, a moment after the last keystroke.
+  const capturedTitle = captured0?.title
+  const capturedEditMode = captured0
+    ? captureModeFor(captured0, scope, captureCapability.features ?? [])
+    : null
+  const capturedEditedText =
+    captured0 &&
+    (capturedEditMode === "selection" ||
+      capturedEditMode === "readable-page" ||
+      capturedEditMode === "article")
+      ? editableText(captured0, capturedEditMode)
+      : null
+
+  // Persist lightweight draft edits IMMEDIATELY to session memory (U04) so
+  // closing the panel within the bulk-save window never loses the latest edit.
+  // Never writes captured text or instructions to `chrome.storage.local`.
   useEffect(() => {
-    if (!ready || !draftRestoredRef.current) return
+    if (!ready || !draftHydrated) return
+    const rev = ++draftRevRef.current
+    if (isEmptyDraft({ captured: captured0, extraPages, instruction })) {
+      void api.removeSession([SESSION_KEYS.draftEdits]).catch(() => undefined)
+      return
+    }
+    const edits: DraftEdits = {
+      v: 1,
+      rev,
+      instruction,
+      scope,
+      workspaceId,
+      targetId: preferredTargetId,
+      targetParams,
+      includeFullUrl,
+      ...(capturedTitle !== undefined ? { captureTitle: capturedTitle } : {}),
+      ...(capturedEditedText !== null &&
+      (capturedEditMode === "selection" ||
+        capturedEditMode === "readable-page" ||
+        capturedEditMode === "article")
+        ? { captureText: { mode: capturedEditMode, text: capturedEditedText } }
+        : {}),
+      savedAt: now(),
+    }
+    void api.writeSession(SESSION_KEYS.draftEdits, edits).catch(() => {
+      setSubmitError(api.message("draftSaveFailed"))
+    })
+  }, [
+    api,
+    captured0,
+    capturedEditMode,
+    capturedEditedText,
+    capturedTitle,
+    draftHydrated,
+    extraPages,
+    includeFullUrl,
+    instruction,
+    now,
+    preferredTargetId,
+    ready,
+    scope,
+    targetParams,
+    workspaceId,
+  ])
+
+  // Persist heavier captured materials into session memory, stamped with the
+  // current revision so reopen merges bulk materials with any newer edit rev.
+  useEffect(() => {
+    if (!ready || !draftHydrated) return
     const timer = setTimeout(() => {
       const draft: PanelDraft = {
         v: 1,
+        rev: draftRevRef.current,
         captured: captured0,
         extraPages,
         scope,
@@ -2194,8 +2475,13 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
         insights,
         savedAt: now(),
       }
-      if (isEmptyDraft(draft)) void api.removeSession([SESSION_KEYS.draft]).catch(() => undefined)
-      else void api.writeSession(SESSION_KEYS.draft, draft).catch(() => undefined)
+      if (isEmptyDraft(draft)) {
+        void api.removeSession([SESSION_KEYS.draft, SESSION_KEYS.draftEdits]).catch(() => undefined)
+      } else {
+        void api.writeSession(SESSION_KEYS.draft, draft).catch(() => {
+          setSubmitError(api.message("draftSaveFailed"))
+        })
+      }
     }, 400)
     return () => clearTimeout(timer)
   }, [
@@ -2203,6 +2489,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     attachments.length,
     captured0,
     devReport,
+    draftHydrated,
     extraPages,
     includeFullUrl,
     insights,
@@ -3617,6 +3904,12 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     connectionEpochRef.current += 1
     disconnectEpochRef.current += 1
     draftEpochRef.current += 1
+    queryEpochRef.current += 1
+    firstPageSeqRef.current += 1
+    loadMoreSeqRef.current += 1
+    confirmedTerminalRef.current.clear()
+    answerMetaRef.current.clear()
+    setLoadingMore(false)
     setSubmitting(false)
     setUploadProgress({})
     setSubmitError(null)
@@ -3964,7 +4257,8 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     setDevReport(null)
     setInsights(NO_INSIGHTS)
     setDesignDiff(null)
-    void api.removeSession([SESSION_KEYS.draft]).catch(() => undefined)
+    draftRevRef.current += 1
+    void api.removeSession([SESSION_KEYS.draft, SESSION_KEYS.draftEdits]).catch(() => undefined)
     setState((current) =>
       current.kind === "ready" || current.kind === "local"
         ? { ...current, captured: null }

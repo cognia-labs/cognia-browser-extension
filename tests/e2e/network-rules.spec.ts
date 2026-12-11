@@ -70,6 +70,7 @@ test.describe("saved rules", () => {
     await panel.getByTestId("rules-body").fill("down")
     await panel.getByTestId("rules-add").click()
     await expect(panel.getByTestId("rules-rule")).toContainText("Answers 503")
+    await expect(panel.getByTestId("rules-apply-state")).toHaveAttribute("data-applied", "applied")
 
     const page = await context.newPage()
     await page.goto(url)
@@ -78,6 +79,7 @@ test.describe("saved rules", () => {
     // Paused, the next load reaches the server.
     await panel.getByRole("button", { name: "Pause rule", exact: true }).click()
     await expect(panel.getByRole("button", { name: "Resume rule", exact: true })).toBeVisible()
+    await expect(panel.getByTestId("rules-apply-state")).toHaveAttribute("data-applied", "applied")
     await page.reload()
     await expect.poll(() => resultOf(page)).toBe("fetch 200 real orders")
 

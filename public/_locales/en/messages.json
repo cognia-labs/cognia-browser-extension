@@ -74,6 +74,9 @@
   "submitPrepareFailed": {
     "message": "Could not save submission state before sending. Nothing was sent; try again."
   },
+  "draftSaveFailed": {
+    "message": "Could not save your draft in browser session memory."
+  },
   "pairGrant": {
     "message": "Grant access"
   },
@@ -653,6 +656,24 @@
   },
   "attachRegionConfirm": {
     "message": "Use this region"
+  },
+  "attachRegionWhole": {
+    "message": "Use whole image"
+  },
+  "attachRegionLeft": {
+    "message": "Left %"
+  },
+  "attachRegionTop": {
+    "message": "Top %"
+  },
+  "attachRegionWidth": {
+    "message": "Width %"
+  },
+  "attachRegionHeight": {
+    "message": "Height %"
+  },
+  "attachRegionSurface": {
+    "message": "Crop area. Drag or use arrow keys to move, Shift plus arrows to resize, and Enter to confirm."
   },
   "attachFailed": {
     "message": "The screenshot could not be taken."
@@ -1419,6 +1440,12 @@
   },
   "annotateHint": {
     "message": "Draw on the screenshot. Numbered markers take a note each, sent as text with the image."
+  },
+  "annotateSurface": {
+    "message": "Annotation canvas. Drag or use arrow keys to move, Enter to place a mark, Shift plus arrows to resize, and Backspace to undo."
+  },
+  "annotatePlace": {
+    "message": "Place mark"
   },
   "annotateToolBox": {
     "message": "Box"
@@ -2710,6 +2737,9 @@
   },
   "rulesErrorWorker": {
     "message": "The extension did not answer. Try again."
+  },
+  "rulesApplying": {
+    "message": "Applying rules…"
   },
   "rulesImportInvalid": {
     "message": "That file is not an export of Cognia request rules."

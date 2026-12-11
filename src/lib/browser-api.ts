@@ -365,6 +365,8 @@ export const STORAGE_KEYS = {
 export const SESSION_KEYS = {
   /** The unsent capture and its instruction (`drafts.ts`). */
   draft: "cognia.draft.v1",
+  /** Lightweight draft edits persisted immediately on change (`drafts.ts`, U04). */
+  draftEdits: "cognia.draftEdits.v1",
   /** The device socket's state, written by the worker for the panel. */
   socketState: "cognia.socketState.v1",
   /** When the Host last said a submission moved; the panel refreshes on change. */
