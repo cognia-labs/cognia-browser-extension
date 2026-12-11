@@ -14,6 +14,7 @@
 
 import type { BrowserTranscriptV1 } from "@cognia/companion-client"
 import type { SiteAnswer } from "./agent/site-permissions"
+import type { CaptureRequest } from "./capture/capture-request"
 import type { PageCapture, PageCaptureOptions } from "./capture/page-capture"
 import type { DesignOverlayState, PageView } from "./inspect/design-overlay"
 import type { ToolbarAction, ToolbarState } from "./inspect/page-toolbar"
@@ -161,6 +162,11 @@ export interface BrowserApi {
 
   /** Hold a port to the worker while the panel is open. */
   connectPanel(): PanelPort
+  /**
+   * Claim the pending capture handoff for this panel's window from the worker,
+   * consuming it atomically so no second window or duplicate mount receives it.
+   */
+  claimCaptureRequest(): Promise<CaptureRequest | null>
   /** Start, stop, share, rename or remove a recording; the worker is the only writer. */
   recordingCommand(command: RecordingCommand): Promise<unknown>
   /** Change the saved request rules; the worker is their only writer (ADR-0242). */

@@ -44,9 +44,11 @@ describe("capturePage", () => {
 
   it("does not extract unrequested whole-page or article content", () => {
     document.body.innerHTML = "<p>Visible</p>"
-    expect(capturePage(document, { wholePage: false, article: false })).toEqual({
+    const first = capturePage(document, { wholePage: false, article: false })
+    expect(first).toEqual({
       title: "Page title",
       url: document.location.href,
+      documentId: expect.any(String),
       selection: null,
       readableText: null,
       readableCharacterCount: 0,
@@ -54,6 +56,11 @@ describe("capturePage", () => {
       metadata: {},
       isPdf: false,
     })
+    expect(first.documentId!.length).toBeGreaterThan(0)
+    // Same document keeps a stable documentId across captures.
+    expect(capturePage(document, { wholePage: false, article: false }).documentId).toBe(
+      first.documentId
+    )
   })
 
   it("never includes a selected draft", () => {

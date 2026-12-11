@@ -12,6 +12,7 @@ import { AGENT_SESSIONS_KEY } from "../agent/sessions"
 import type { SocketLike } from "../agent/socket-client"
 import { memoryStorageArea } from "../agent/storage-area"
 import { SESSION_KEYS, STORAGE_KEYS } from "../browser-api"
+import { CAPTURE_HANDOFFS_KEY, CAPTURE_REQUEST_KEY } from "../capture/capture-request"
 import type { HostClient } from "../client"
 import { STATUS_SNAPSHOT_KEY, type StatusSnapshot } from "./status-tracker"
 import { STATUS_ALARM, createWorker } from "./worker"
@@ -954,6 +955,47 @@ describe("createWorker", () => {
     } finally {
       jest.useRealTimers()
     }
+  })
+
+  it("stores capture handoffs per window in session storage only, claims once, and cleans legacy local key on start (U09, U14)", async () => {
+    const h = harness()
+    // Seed a legacy local-storage payload (e.g., omnibox/link left on disk before restart).
+    await h.local.set(CAPTURE_REQUEST_KEY, {
+      tabId: 9,
+      mode: "link",
+      requestedAt: 5_000,
+      linkUrl: "https://secret.test/link",
+      instruction: "secret omnibox text",
+    })
+    await h.worker.start()
+    // Startup removes legacy local key and never re-executes it.
+    expect(await h.local.get(CAPTURE_REQUEST_KEY)).toBeNull()
+
+    await h.worker.recordCaptureRequest(
+      { windowId: 1, tabId: 11, mode: "link", requestedAt: 5_000, linkUrl: "https://a.test/x" },
+      "https://a.test/page"
+    )
+    await h.worker.recordCaptureRequest(
+      { windowId: 2, tabId: 22, mode: "auto", requestedAt: 5_000, instruction: "Summarize" },
+      "https://b.test/page"
+    )
+    // Never persisted to `chrome.storage.local`!
+    expect(await h.local.get(CAPTURE_REQUEST_KEY)).toBeNull()
+    expect(await h.session.get(CAPTURE_HANDOFFS_KEY)).toHaveLength(2)
+
+    // Untrusted sender cannot claim.
+    await expect(h.worker.claimCaptureRequest(1, "https://evil.test/")).resolves.toBeNull()
+    // Window 1 claims once; concurrent second claim for window 1 gets null.
+    const [claim1a, claim1b] = await Promise.all([
+      h.worker.claimCaptureRequest(1, "chrome-extension://x/sidepanel.html"),
+      h.worker.claimCaptureRequest(1, "chrome-extension://x/sidepanel.html"),
+    ])
+    expect([claim1a, claim1b].filter(Boolean)).toHaveLength(1)
+    expect((claim1a ?? claim1b)?.tabId).toBe(11)
+    // Window 2 still gets its own handoff.
+    const claim2 = await h.worker.claimCaptureRequest(2, "chrome-extension://x/sidepanel.html")
+    expect(claim2?.tabId).toBe(22)
+    expect(await h.session.get(CAPTURE_HANDOFFS_KEY)).toBeNull()
   })
 
   it("reads notification ids back", () => {

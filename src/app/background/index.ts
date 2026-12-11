@@ -29,18 +29,17 @@ import {
 import { PANEL_PORT, createWorker } from "@ext/src/lib/background/worker"
 import {
   CAPTURE_MENU_IDS,
-  CAPTURE_REQUEST_KEY,
   QUICK_ACTIONS,
   QUICK_ACTION_LABEL_KEYS,
   captureRequestForCommand,
   captureRequestForMenu,
   captureRequestForOmnibox,
+  isCaptureHandoffClaimMessage,
   quickActionMenuId,
   shouldOfferCaptureMenu,
   type CaptureRequest,
 } from "@ext/src/lib/capture/capture-request"
 import { createHostClient, restoreSigner } from "@ext/src/lib/client"
-import { isBlockedUrl, parsePreferences } from "@ext/src/lib/preferences"
 import { STORAGE_KEYS } from "@ext/src/lib/browser-api"
 
 /**
@@ -114,17 +113,17 @@ export default defineBackground(() => {
   void chrome.sidePanel?.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => undefined)
 
   /**
-   * Record a capture for the panel and open it. `open` must run in the
-   * gesture's own turn — an `await` before it would lose the gesture — so the
-   * write and the open start together.
+   * Record a window-scoped capture handoff in session memory and open the
+   * panel. `open` must run in the gesture's own turn — an `await` before it
+   * would lose the gesture — so the worker handoff and the open start together.
    */
   function requestCapture(request: CaptureRequest, windowId: number | undefined, url: string) {
-    void (async () => {
-      const preferences = parsePreferences(await local.get(STORAGE_KEYS.preferences))
-      // A blocked site opens the panel, which says why, but records nothing.
-      if (isBlockedUrl(url, preferences.blockedHosts)) return
-      await chrome.storage.local.set({ [CAPTURE_REQUEST_KEY]: request })
-    })()
+    const handoff: CaptureRequest = {
+      ...request,
+      ...(windowId !== undefined ? { windowId } : {}),
+      ...(shouldOfferCaptureMenu(url) ? { pageUrl: url } : {}),
+    }
+    void ready.then(() => worker.recordCaptureRequest(handoff, url)).catch(() => undefined)
     if (windowId !== undefined) void chrome.sidePanel?.open({ windowId }).catch(() => undefined)
   }
 
@@ -221,6 +220,12 @@ export default defineBackground(() => {
 
   chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
     if (sender.id !== chrome.runtime.id) return false
+    if (isCaptureHandoffClaimMessage(message)) {
+      void ready
+        .then(() => worker.claimCaptureRequest(message.windowId, sender.url))
+        .then(sendResponse, () => sendResponse(null))
+      return true
+    }
     if (isAgentPermissionMessage(message)) {
       void ready
         .then(() => worker.onPermissionMessage(message, sender.url))

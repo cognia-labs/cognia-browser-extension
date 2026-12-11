@@ -15,7 +15,12 @@ import type { DevSnapshot } from "@ext/src/lib/inspect/dev-report"
 import type { ElementDescription } from "@ext/src/lib/inspect/element-context"
 import { measureBoxes, type MeasureResult } from "@ext/src/lib/inspect/measure"
 import { SESSION_KEYS, STORAGE_KEYS } from "@ext/src/lib/browser-api"
-import { CAPTURE_REQUEST_KEY } from "@ext/src/lib/capture/capture-request"
+import {
+  CAPTURE_HANDOFFS_KEY,
+  CAPTURE_REQUEST_KEY,
+  claimCaptureHandoff,
+  parseCaptureHandoffs,
+} from "@ext/src/lib/capture/capture-request"
 import { SidePanel } from "./side-panel"
 
 const CAPABILITY: BrowserCompanionCapabilityV1 = {
@@ -208,6 +213,7 @@ const DESCRIPTION: ElementDescription = {
 
 function harness(overrides: Partial<Harness> = {}): Harness & { makeClient: never } {
   const store = new Map<string, unknown>(overrides.store ?? [])
+  const lastTabUrls = new Map<number, string>()
   const state: Harness = {
     submitAttempts: [],
     submitted: [],
@@ -416,31 +422,48 @@ function harness(overrides: Partial<Harness> = {}): Harness & { makeClient: neve
     // api wrote to another.
     store,
     api: {
-      activeTab: async () => ({
-        id: 1,
-        url: "https://example.com/a?x=1",
-        title: "A page",
-        windowId: 1,
-      }),
-      tabById: async (id) => ({
-        id,
-        url: `https://example.com/tab-${id}`,
-        title: `Tab ${id}`,
-        windowId: 1,
-      }),
-      capturePage: async () => ({
-        title: "A page",
-        url: "https://example.com/a?x=1",
-        selection: {
-          text: "the selected sentence",
-          markdown: "the selected sentence",
-        },
-        readableText: null,
-        readableCharacterCount: 0,
-        article: null,
-        metadata: {},
-        isPdf: false,
-      }),
+      activeTab: async () => {
+        const tab = {
+          id: 1,
+          url: "https://example.com/a?x=1",
+          title: "A page",
+          windowId: 1,
+        }
+        lastTabUrls.set(tab.id, tab.url)
+        return tab
+      },
+      tabById: async (id) => {
+        const knownUrl = lastTabUrls.get(id)
+        const tab = {
+          id,
+          url: knownUrl ?? `https://example.com/tab-${id}`,
+          title: knownUrl ? "A page" : `Tab ${id}`,
+          windowId: 1,
+        }
+        lastTabUrls.set(tab.id, tab.url)
+        return tab
+      },
+      capturePage: async (tabId) => {
+        const listed = (await state.api.listTabs()).find((tab) => tab.id === tabId)
+        const url =
+          lastTabUrls.get(tabId) ??
+          listed?.url ??
+          (tabId === 1 ? "https://example.com/a?x=1" : `https://example.com/tab-${tabId}`)
+        return {
+          title: "A page",
+          url,
+          documentId: `doc-${tabId}`,
+          selection: {
+            text: "the selected sentence",
+            markdown: "the selected sentence",
+          },
+          readableText: null,
+          readableCharacterCount: 0,
+          article: null,
+          metadata: {},
+          isPdf: false,
+        }
+      },
       captureTranscript: async () => ({
         status: "unavailable",
         reason: "not_a_video",
@@ -546,6 +569,15 @@ function harness(overrides: Partial<Harness> = {}): Harness & { makeClient: neve
             state.portOpen = false
           },
         }
+      },
+      claimCaptureRequest: async () => {
+        const current = parseCaptureHandoffs(state.sessionStore.get(CAPTURE_HANDOFFS_KEY), 1_000)
+        const { claimed, remaining } = claimCaptureHandoff(current, 1, 1_000)
+        if (claimed) {
+          if (remaining.length === 0) state.sessionStore.delete(CAPTURE_HANDOFFS_KEY)
+          else state.sessionStore.set(CAPTURE_HANDOFFS_KEY, remaining)
+        }
+        return claimed
       },
       answerSiteQuestion: async (id, answer) => {
         state.siteAnswers.push([id, answer])
@@ -1197,9 +1229,11 @@ describe("SidePanel capture and settings", () => {
     const state = harness({ store: new Map([[STORAGE_KEYS.localMode, true]]) as never })
     const tab = { id: 1, url: "https://example.com/a", title: "A page", windowId: 1 }
     state.api.activeTab = async () => (state.granted.has("tabs") ? tab : null)
+    state.api.tabById = async () => tab
     const read = state.api.capturePage
     state.api.capturePage = async (...args) => ({
       ...(await read(...args)),
+      url: tab.url,
       readableText: "the whole page",
       readableCharacterCount: 14,
     })
@@ -1943,10 +1977,13 @@ describe("SidePanel capture and settings", () => {
     // rendered as a tab, the panel itself. Re-querying the active tab throws
     // away the only record of what the user pointed at.
     const state = harness({
-      store: new Map<string, unknown>([
-        [STORAGE_KEYS.pairing, PAIRING],
-        [CAPTURE_REQUEST_KEY, { tabId: 42, mode: "selection", requestedAt: 1_000 }],
-      ]) as never,
+      store: new Map<string, unknown>([[STORAGE_KEYS.pairing, PAIRING]]) as never,
+      sessionStore: new Map<string, unknown>([
+        [
+          CAPTURE_HANDOFFS_KEY,
+          [{ requestId: "r-42", windowId: 1, tabId: 42, mode: "selection", requestedAt: 1_000 }],
+        ],
+      ]),
       api: {
         activeTab: async () => ({
           id: 1,
@@ -1960,15 +1997,19 @@ describe("SidePanel capture and settings", () => {
     expect(await screen.findByTestId("capture-url")).toHaveTextContent("https://example.com/tab-42")
     // And consumed, so reopening the panel does not re-read a page nobody
     // asked about a second time.
-    await waitFor(() => expect(state.store.get(CAPTURE_REQUEST_KEY)).toBeUndefined())
+    await waitFor(() => expect(state.sessionStore.get(CAPTURE_HANDOFFS_KEY)).toBeUndefined())
+    expect(state.store.get(CAPTURE_REQUEST_KEY)).toBeUndefined()
   })
 
   it("says so when the recorded tab has closed", async () => {
     const state = harness({
-      store: new Map<string, unknown>([
-        [STORAGE_KEYS.pairing, PAIRING],
-        [CAPTURE_REQUEST_KEY, { tabId: 42, mode: "page", requestedAt: 1_000 }],
-      ]) as never,
+      store: new Map<string, unknown>([[STORAGE_KEYS.pairing, PAIRING]]) as never,
+      sessionStore: new Map<string, unknown>([
+        [
+          CAPTURE_HANDOFFS_KEY,
+          [{ requestId: "r-closed", windowId: 1, tabId: 42, mode: "page", requestedAt: 1_000 }],
+        ],
+      ]),
       api: { tabById: async () => null } as never,
     })
     renderPanel(state)
@@ -2128,14 +2169,18 @@ describe("SidePanel resilience", () => {
     renderPanel(state)
     await screen.findByTestId("capture-empty")
 
-    await state.api.write(CAPTURE_REQUEST_KEY, {
-      tabId: 7,
-      mode: "selection",
-      requestedAt: 1_000,
-    })
+    await state.api.writeSession(CAPTURE_HANDOFFS_KEY, [
+      {
+        requestId: "r-7",
+        windowId: 1,
+        tabId: 7,
+        mode: "selection",
+        requestedAt: 1_000,
+      },
+    ])
 
     expect(await screen.findByTestId("capture-url")).toHaveTextContent("https://example.com/tab-7")
-    await waitFor(() => expect(state.store.get(CAPTURE_REQUEST_KEY)).toBeUndefined())
+    await waitFor(() => expect(state.sessionStore.get(CAPTURE_HANDOFFS_KEY)).toBeUndefined())
   })
 
   it("stops listening for capture requests once it is gone", async () => {
@@ -2144,9 +2189,9 @@ describe("SidePanel resilience", () => {
     })
     const view = renderPanel(state)
     await screen.findByTestId("capture-empty")
-    expect(state.storageListeners.get(CAPTURE_REQUEST_KEY)?.size).toBe(1)
+    expect(state.sessionListeners.get(CAPTURE_HANDOFFS_KEY)?.size).toBe(1)
     view.unmount()
-    expect(state.storageListeners.get(CAPTURE_REQUEST_KEY)?.size ?? 0).toBe(0)
+    expect(state.sessionListeners.get(CAPTURE_HANDOFFS_KEY)?.size ?? 0).toBe(0)
   })
 
   it("keeps the capture when the appearance changes", async () => {
@@ -2184,7 +2229,7 @@ describe("SidePanel resilience", () => {
       api: {
         capturePage: async () => ({
           title: "A page",
-          url: "https://example.com/a",
+          url: "https://example.com/a?x=1",
           // Three bytes of ASCII, then an emoji: a five-byte ceiling lands
           // inside the surrogate pair.
           selection: { text: "abc😀def", markdown: "abc😀def" },
@@ -2262,11 +2307,22 @@ describe("SidePanel — ADR-0228", () => {
   }
 
   function paired(overrides: Partial<Harness> = {}) {
-    return harness({
+    const h = harness({
       store: new Map([[STORAGE_KEYS.pairing, PAIRING]]) as never,
       ...overrides,
-      api: { capturePage: async () => RICH_CAPTURE, ...overrides.api } as never,
     })
+    if (!overrides.api?.capturePage) {
+      const baseCapture = h.api.capturePage
+      h.api.capturePage = async (tabId, opts) => {
+        const base = await baseCapture(tabId, opts)
+        return {
+          ...RICH_CAPTURE,
+          url: base.url,
+          documentId: `doc-${tabId}`,
+        }
+      }
+    }
+    return h
   }
 
   async function captureAndAsk(
@@ -2423,19 +2479,23 @@ describe("SidePanel — ADR-0228", () => {
 
   it("acts on a quick action and a right-clicked link recorded by the worker", async () => {
     const state = paired({
-      store: new Map<string, unknown>([
-        [STORAGE_KEYS.pairing, PAIRING],
+      store: new Map<string, unknown>([[STORAGE_KEYS.pairing, PAIRING]]) as never,
+      sessionStore: new Map<string, unknown>([
         [
-          CAPTURE_REQUEST_KEY,
-          {
-            tabId: 4,
-            mode: "link",
-            requestedAt: 990,
-            linkUrl: "https://b.test/x",
-            quickAction: "summarize",
-          },
+          CAPTURE_HANDOFFS_KEY,
+          [
+            {
+              requestId: "r-link",
+              windowId: 1,
+              tabId: 4,
+              mode: "link",
+              requestedAt: 990,
+              linkUrl: "https://b.test/x",
+              quickAction: "summarize",
+            },
+          ],
         ],
-      ]) as never,
+      ]),
     })
     renderPanel(state, FEATURED)
     await screen.findByTestId("capture-link")
@@ -2684,10 +2744,13 @@ describe("SidePanel — ADR-0228", () => {
 
     it("starts the picker on the tab the context menu named", async () => {
       const state = paired({
-        store: new Map<string, unknown>([
-          [STORAGE_KEYS.pairing, PAIRING],
-          [CAPTURE_REQUEST_KEY, { tabId: 4, mode: "inspect", requestedAt: 990 }],
-        ]) as never,
+        store: new Map<string, unknown>([[STORAGE_KEYS.pairing, PAIRING]]) as never,
+        sessionStore: new Map<string, unknown>([
+          [
+            CAPTURE_HANDOFFS_KEY,
+            [{ requestId: "r-inspect", windowId: 1, tabId: 4, mode: "inspect", requestedAt: 990 }],
+          ],
+        ]),
       })
       renderPanel(state, FEATURED)
       expect(await screen.findByTestId("pick-0")).toBeInTheDocument()
@@ -2916,7 +2979,7 @@ describe("SidePanel — ADR-0228", () => {
           reader.readAsText(blobs[0]!)
         })
         expect(text).toContain("Tighten this")
-        expect(text).toContain("https://example.com/tab-1")
+        expect(text).toContain("https://example.com/a")
         expect(text).toContain("## Picked elements (1)")
         await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledWith("blob:cognia/1"))
       } finally {
@@ -3389,7 +3452,7 @@ describe("SidePanel — ADR-0228", () => {
       await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1))
       const text = (writeText.mock.calls[0] as unknown as [string])[0]
       expect(
-        text.startsWith("# A page\n\nhttps://example.com/tab-1\n\ninspectDefaultInstruction")
+        text.startsWith("# A page\n\nhttps://example.com/a\n\ninspectDefaultInstruction")
       ).toBe(true)
       expect(text).toContain("## Picked elements (1)")
       expect(await screen.findByRole("button", { name: "copyContextDone" })).toBeInTheDocument()
@@ -3658,6 +3721,13 @@ describe("SidePanel — ADR-0228", () => {
       const tab = { id: 1, url, title: "A page", windowId: 1 }
       state.api.activeTab = async () => ({ ...tab })
       state.api.tabById = async (id) => (id === 1 ? { ...tab } : null)
+      const prevCapture = state.api.capturePage
+      state.api.capturePage = async (tabId, opts) => {
+        const base = await prevCapture(tabId, opts)
+        if (tabId === 1) return { ...base, url: tab.url }
+        const listed = (await state.api.listTabs()).find((entry) => entry.id === tabId)
+        return listed ? { ...base, url: listed.url } : base
+      }
       return (next: string) => {
         tab.url = next
       }
@@ -3746,7 +3816,11 @@ describe("SidePanel — ADR-0228", () => {
       fireEvent.click(screen.getByTestId("submit"))
       await waitFor(() => expect(screen.getByTestId("submit")).toBeDisabled())
 
-      state.api.capturePage = async () => ({ ...RICH_CAPTURE, title: "B page" })
+      state.api.capturePage = async () => ({
+        ...RICH_CAPTURE,
+        title: "B page",
+        url: "https://example.com/a?x=1",
+      })
       fireEvent.click(screen.getByTestId("capture-now"))
       await screen.findByText("B page")
       fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Ask about B" } })
@@ -3840,14 +3914,24 @@ describe("SidePanel — ADR-0228", () => {
             finishA = resolve
             failA = reject
           })
-        return Promise.resolve({ ...RICH_CAPTURE, title: "B page" })
+        return Promise.resolve({
+          ...RICH_CAPTURE,
+          title: "B page",
+          url: "https://example.com/a?x=1",
+        })
       }
       renderPanel(state, FEATURED)
       fireEvent.click(await screen.findByTestId("capture-now"))
       await waitFor(() => expect(calls).toBe(1))
       fireEvent.click(screen.getByTestId("capture-whole-page"))
       await screen.findByText("B page")
-      await act(async () => finishA({ ...RICH_CAPTURE, title: "A page, late" }))
+      await act(async () =>
+        finishA({
+          ...RICH_CAPTURE,
+          title: "A page, late",
+          url: "https://example.com/a?x=1",
+        })
+      )
       expect(screen.queryByText("A page, late")).toBeNull()
       expect(screen.getByText("B page")).toBeInTheDocument()
 
@@ -4240,6 +4324,202 @@ describe("SidePanel — ADR-0228", () => {
       expect(await screen.findByTestId("submit-error")).toHaveTextContent("submitPrepareFailed")
       expect(screen.getByTestId("submit")).toBeEnabled()
       expect(state.submitAttempts).toHaveLength(0)
+    })
+  })
+
+  describe("Stage 3 — Page identity & handoff (U01, U10, U09, U05, U13)", () => {
+    it("U01: rejects same-origin navigation during capture instead of mixing new body with old URL", async () => {
+      const state = paired()
+      state.api.activeTab = async () => ({
+        id: 1,
+        url: "https://example.com/old-page",
+        title: "Old page",
+        windowId: 1,
+      })
+      // Simulate the tab navigating to /new-page before capturePage executes.
+      state.api.capturePage = async () => ({
+        ...RICH_CAPTURE,
+        title: "New page",
+        url: "https://example.com/new-page",
+        readableText: "New body content",
+        readableCharacterCount: 16,
+      })
+      renderPanel(state, FEATURED)
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      expect(await screen.findByTestId("submit-error")).toHaveTextContent("captureNavigated")
+      expect(screen.queryByTestId("capture-preview")).toBeNull()
+    })
+
+    it("U01: rejects right-clicked link handoff when tab navigated away from original page", async () => {
+      const state = paired({
+        sessionStore: new Map<string, unknown>([
+          [
+            CAPTURE_HANDOFFS_KEY,
+            [
+              {
+                requestId: "r-nav",
+                windowId: 1,
+                tabId: 4,
+                pageUrl: "https://example.com/origin-page",
+                mode: "link",
+                requestedAt: 995,
+                linkUrl: "https://example.com/clicked-link",
+              },
+            ],
+          ],
+        ]),
+      })
+      state.api.tabById = async () => ({
+        id: 4,
+        url: "https://example.com/navigated-elsewhere",
+        title: "Elsewhere",
+        windowId: 1,
+      })
+      renderPanel(state, FEATURED)
+      expect(await screen.findByTestId("submit-error")).toHaveTextContent("captureNavigated")
+      expect(screen.queryByTestId("capture-link")).toBeNull()
+    })
+
+    it("U10: clicking Text, Measure, or Screenshot on Tab A's toolbar never mutates Tab B's draft or page", async () => {
+      const tabA = { id: 1, url: "https://a.test/page", title: "Page A", windowId: 1 }
+      const tabB = { id: 2, url: "https://b.test/page", title: "Page B", windowId: 1 }
+      let active = tabA
+      const state = paired()
+      state.api.activeTab = async () => active
+      state.api.tabById = async (id) => (id === 1 ? tabA : id === 2 ? tabB : null)
+      state.api.capturePage = async (id) => ({
+        ...RICH_CAPTURE,
+        title: id === 1 ? "Page A" : "Page B",
+        url: id === 1 ? tabA.url : tabB.url,
+        documentId: `doc-${id}`,
+      })
+      renderPanel(state, FEATURED)
+      // Open floating toolbar while on Tab A.
+      fireEvent.click(await screen.findByTestId("toolbar-toggle"))
+      await waitFor(() => expect(state.toolbarStates.length).toBeGreaterThan(0))
+      // Switch active tab to Tab B and capture Tab B into the draft.
+      active = tabB
+      fireEvent.click(screen.getByTestId("capture-now"))
+      await waitFor(() =>
+        expect(screen.getByTestId("capture-url")).toHaveTextContent("https://b.test/page")
+      )
+      // Tab A's toolbar Shot button is marked disabled because draft belongs to Tab B.
+      expect(state.toolbarStates.at(-1)?.disabled).toContain("shot")
+
+      // Click Text, Measure, Screenshot, Pick on Tab A's toolbar:
+      // NONE may execute on Tab B or attach to Tab B's draft!
+      for (const action of ["text", "measure", "shot", "pick"] as const) {
+        act(() => state.pressToolbar?.(action, 1))
+        expect(await screen.findByTestId("submit-error")).toHaveTextContent("toolbarTargetStale")
+      }
+      expect(state.inspectCalls).not.toContain("edit-text:2")
+      expect(state.inspectCalls).not.toContain("measure:2")
+      expect(state.inspectCalls).not.toContain("pick:2")
+      expect(screen.queryByTestId(/^attachment-remove-/)).toBeNull()
+    })
+
+    it("U09: two window side panels sharing one handoff store never consume each other's or duplicate a request", async () => {
+      const sharedSession = new Map<string, unknown>()
+      const sharedSessionListeners = new Map<string, Set<(value: unknown) => void>>()
+      const makeWindowPanel = (windowId: number) => {
+        const h = paired({ sessionStore: sharedSession })
+        h.api.onSessionChange = (key, listener) => {
+          const set = sharedSessionListeners.get(key) ?? new Set()
+          set.add(listener)
+          sharedSessionListeners.set(key, set)
+          return () => set.delete(listener)
+        }
+        h.api.claimCaptureRequest = async () => {
+          const current = parseCaptureHandoffs(sharedSession.get(CAPTURE_HANDOFFS_KEY), 1_000)
+          const { claimed, remaining } = claimCaptureHandoff(current, windowId, 1_000)
+          if (claimed) {
+            if (remaining.length === 0) sharedSession.delete(CAPTURE_HANDOFFS_KEY)
+            else sharedSession.set(CAPTURE_HANDOFFS_KEY, remaining)
+          }
+          return claimed
+        }
+        return h
+      }
+
+      sharedSession.set(CAPTURE_HANDOFFS_KEY, [
+        { requestId: "req-w1", windowId: 1, tabId: 10, mode: "page", requestedAt: 999 },
+        { requestId: "req-w2", windowId: 2, tabId: 20, mode: "page", requestedAt: 999 },
+      ])
+      const panel1 = makeWindowPanel(1)
+      const panel2 = makeWindowPanel(2)
+      const view1 = renderPanel(panel1, FEATURED)
+      const view2 = renderPanel(panel2, FEATURED)
+      await waitFor(() => {
+        const urls = screen.getAllByTestId("capture-url").map((el) => el.textContent)
+        expect(urls.sort()).toEqual(["https://example.com/tab-10", "https://example.com/tab-20"])
+      })
+      expect(sharedSession.has(CAPTURE_HANDOFFS_KEY)).toBe(false)
+      view1.unmount()
+      view2.unmount()
+    })
+
+    it("U05: Inspect permission prompt is visible in-place and resumes Pick after grant", async () => {
+      let granted = false
+      const state = paired()
+      state.api.activeTab = async () => ({
+        id: 1,
+        url: "https://site.test/page",
+        title: "Site",
+        windowId: 1,
+      })
+      state.api.tabById = async () => ({
+        id: 1,
+        url: "https://site.test/page",
+        title: "Site",
+        windowId: 1,
+      })
+      state.api.requestPermissions = async () => {
+        granted = true
+        return true
+      }
+      state.api.capturePage = async () => {
+        if (!granted) throw new Error("Cannot access contents of the page")
+        return { ...RICH_CAPTURE, url: "https://site.test/page", documentId: "doc-site" }
+      }
+      renderPanel(state, FEATURED)
+      // Stay on Inspect tab and trigger Pick without site grant.
+      fireEvent.click(await screen.findByTestId("tab-inspect"))
+      fireEvent.click(screen.getByTestId("pick-element"))
+      // Prompt MUST be visible in-place on Inspect tab (not hidden on Send!).
+      const allowBtn = await screen.findByRole("button", { name: "captureAllowSite" })
+      expect(allowBtn).toBeVisible()
+
+      // Clicking Allow captures AND resumes the Pick action automatically!
+      fireEvent.click(allowBtn)
+      expect(await screen.findByTestId("pick-0")).toBeInTheDocument()
+      expect(state.inspectCalls).toContain("pick:1")
+    })
+
+    it("U13: cancelling ExtraPages mid-capture never adds the late page to the submission", async () => {
+      let releaseTab2!: () => void
+      const tab2Gate = new Promise<void>((resolve) => {
+        releaseTab2 = resolve
+      })
+      const state = paired()
+      const origCapture = state.api.capturePage
+      state.api.capturePage = async (tabId, opts) => {
+        if (tabId === 2) await tab2Gate
+        return origCapture(tabId, opts)
+      }
+      renderPanel(state, FEATURED)
+      await captureAndAsk()
+      fireEvent.click(screen.getByTestId("extra-pages-add"))
+      fireEvent.click(await screen.findByTestId("extra-pages-tab-2"))
+      // Cancel while tab 2 capture is still in flight.
+      fireEvent.click(screen.getByRole("button", { name: "cancel" }))
+      releaseTab2()
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      })
+      expect(screen.queryByTestId("extra-page-0")).toBeNull()
+      fireEvent.click(screen.getByTestId("submit"))
+      await waitFor(() => expect(state.submitted).toHaveLength(1))
+      expect(state.submitted[0]).not.toHaveProperty("additionalContexts")
     })
   })
 })

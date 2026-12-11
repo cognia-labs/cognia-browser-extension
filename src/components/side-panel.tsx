@@ -72,10 +72,11 @@ import {
   type TabRef,
 } from "@ext/src/lib/browser-api"
 import {
-  CAPTURE_REQUEST_KEY,
+  CAPTURE_HANDOFFS_KEY,
+  CAPTURE_REQUEST_TTL_MS,
   isFreshCaptureRequest,
-  parseCaptureRequest,
   type CaptureRequest,
+  type QuickActionId,
 } from "@ext/src/lib/capture/capture-request"
 import { isYouTubeWatchUrl } from "@ext/src/lib/capture/youtube-transcript"
 import { normalizeCaptureUrl } from "@ext/src/lib/capture/normalize-url"
@@ -223,11 +224,31 @@ export interface SidePanelProps {
   now?: () => number
 }
 
+type CaptureFollowUp =
+  | { kind: "pick" }
+  | { kind: "measure" }
+  | { kind: "text" }
+  | { kind: "quick-action"; action: QuickActionId }
+  | { kind: "instruction"; text: string }
+  | { kind: "attach-image"; url: string }
+
+interface CaptureIntent {
+  expectedUrl?: string
+  followUp?: CaptureFollowUp
+  targetView?: "send" | "inspect"
+}
+
 type CaptureAccessRequest = {
   scope: CaptureScope
   link?: BrowserLinkContextV1
   image?: BrowserImageContextV1
-} & ({ kind: "identify"; tabId?: number } | { kind: "site"; tabId: number; origin: string })
+  followUp?: CaptureFollowUp
+  targetView?: "send" | "inspect"
+  createdAt: number
+} & (
+  | { kind: "identify"; tabId?: number; expectedUrl?: string }
+  | { kind: "site"; tabId: number; origin: string; expectedUrl: string }
+)
 
 /**
  * The default clock, defined once.
@@ -290,7 +311,12 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
   const [attachments, setAttachments] = useState<PendingAttachment[]>([])
   const [attachBusy, setAttachBusy] = useState<AttachAction | null>(null)
   const [uploadProgress, setUploadProgress] = useState<Record<string, number>>({})
-  const [regionSource, setRegionSource] = useState<string | null>(null)
+  const [regionSource, setRegionSource] = useState<{
+    src: string
+    tabId: number
+    pageUrl: string
+    capture: CapturedPage | null
+  } | null>(null)
   // A screenshot being marked up: its id, the clean shot, the marks so far.
   const [annotating, setAnnotating] = useState<{
     id: string
@@ -400,6 +426,8 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
   /** The tab with the floating toolbar on it, while it is shown. */
   const [toolbarTab, setToolbarTab] = useState<number | null>(null)
   const toolbarTabRef = useRef<number | null>(null)
+  /** Tab and URL the floating toolbar was opened on, to detect stale toolbar actions (U10). */
+  const toolbarDocRef = useRef<{ tabId: number; url: string } | null>(null)
   const toolbarStateRef = useRef<ToolbarState | null>(null)
   const toolbarActionRef = useRef<((action: ToolbarAction, tabId: number) => void) | null>(null)
   /** That tab's browser zoom: the toolbar keeps its size and shows a minimap when zoomed in. */
@@ -410,6 +438,8 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
   const overlayImageRef = useRef<string | null>(null)
   const readingMocksRef = useRef(false)
   const startPickRef = useRef<((tabId?: number) => Promise<void>) | null>(null)
+  const startMeasureRef = useRef<((tabId?: number) => Promise<void>) | null>(null)
+  const startTextEditingRef = useRef<((tabId?: number) => Promise<void>) | null>(null)
   const clientRef = useRef<HostClient | null>(null)
   /** Bumped on every disconnect, local-mode switch, pairing, or client replacement. */
   const connectionEpochRef = useRef(0)
@@ -837,7 +867,8 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
       extras: {
         link?: BrowserLinkContextV1
         image?: BrowserImageContextV1
-      } = {}
+      } = {},
+      intent: CaptureIntent = {}
     ): Promise<
       | { ok: true; page: CapturedPage }
       | { ok: false; message: string; access?: CaptureAccessRequest }
@@ -850,6 +881,9 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
       if (!decision.ok) return { ok: false, message: api.message("captureRestricted") }
       if (isBlockedUrl(tab.url, preferences.blockedHosts)) {
         return { ok: false, message: api.message("captureBlocked") }
+      }
+      if (intent.expectedUrl && tab.url !== intent.expectedUrl) {
+        return { ok: false, message: api.message("captureNavigated") }
       }
       const features = featuresRef.current
       let capture
@@ -876,27 +910,50 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
               kind: "site",
               tabId: tab.id,
               origin: new URL(decision.url).origin,
+              expectedUrl: tab.url,
               scope: requested,
+              createdAt: now(),
               ...extras,
+              ...(intent.followUp ? { followUp: intent.followUp } : {}),
+              ...(intent.targetView ? { targetView: intent.targetView } : {}),
             },
           }
         }
         return { ok: false, message: api.message("captureReadFailed") }
       }
+      // Bind extracted body, title, URL, extras and permissions to the SAME
+      // live document (U01). If the tab navigated (same-origin, cross-origin,
+      // or SPA route change) between reading the tab snapshot and extracting
+      // the document, reject the mismatched capture and prompt re-capture.
+      const actualRawUrl = capture.url || tab.url
+      const actualDecision = normalizeCaptureUrl(actualRawUrl, false)
+      if (!actualDecision.ok) return { ok: false, message: api.message("captureRestricted") }
+      if (isBlockedUrl(actualRawUrl, preferences.blockedHosts)) {
+        return { ok: false, message: api.message("captureBlocked") }
+      }
+      if (actualRawUrl !== tab.url || (intent.expectedUrl && actualRawUrl !== intent.expectedUrl)) {
+        return { ok: false, message: api.message("captureNavigated") }
+      }
       const transcript =
-        features.includes("transcript") && isYouTubeWatchUrl(tab.url)
+        features.includes("transcript") && isYouTubeWatchUrl(actualRawUrl)
           ? await api.captureTranscript(tab.id, navigator.language || "en").catch(() => ({
               status: "unavailable" as const,
               reason: "fetch_failed" as const,
             }))
           : null
+      if (transcript !== null) {
+        const afterTranscript = await api.tabById(tab.id).catch(() => null)
+        if (afterTranscript && afterTranscript.url !== actualRawUrl) {
+          return { ok: false, message: api.message("captureNavigated") }
+        }
+      }
       const page = toCapturedPage(
         {
           tabId: tab.id,
           tabTitle: tab.title,
-          normalizedUrl: decision.url,
-          rawUrl: tab.url,
-          strippedQuery: decision.strippedQuery || decision.strippedFragment,
+          normalizedUrl: actualDecision.url,
+          rawUrl: actualRawUrl,
+          strippedQuery: actualDecision.strippedQuery || actualDecision.strippedFragment,
           capture,
           transcript,
           link: extras.link ?? null,
@@ -932,7 +989,8 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
       extras: {
         link?: BrowserLinkContextV1
         image?: BrowserImageContextV1
-      } = {}
+      } = {},
+      intent: CaptureIntent = {}
     ): Promise<CapturedPage | null> => {
       // Only the newest capture lands. A slow read of A finishing after B was
       // shown — or after the capture was cleared — must not replace B, nor
@@ -946,13 +1004,23 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
       if (!current()) return null
       if (!tab) {
         // Without activeTab or a host grant Chrome may omit the tab's URL.
-        // Keep the capture intent so its permission action can identify the
-        // site with the optional tabs permission, then ask for that site only.
-        offerCaptureAccess({ kind: "identify", tabId, scope: wanted, ...extras })
+        // Keep the full capture & follow-up intent so its permission action
+        // can identify the site with the optional tabs permission, then ask
+        // for that site only and resume the original action once granted.
+        offerCaptureAccess({
+          kind: "identify",
+          tabId,
+          scope: wanted,
+          createdAt: now(),
+          ...extras,
+          ...(intent.expectedUrl ? { expectedUrl: intent.expectedUrl } : {}),
+          ...(intent.followUp ? { followUp: intent.followUp } : {}),
+          ...(intent.targetView ? { targetView: intent.targetView } : {}),
+        })
         setSubmitError(api.message("captureNoGrant"))
         return null
       }
-      const outcome = await readPage(tab, wanted, extras)
+      const outcome = await readPage(tab, wanted, extras, intent)
       if (!current()) return null
       if (!outcome.ok) {
         if (outcome.access) offerCaptureAccess(outcome.access)
@@ -985,6 +1053,9 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
       // So do the checks and reports: each belongs to the page it was read
       // from — the tab and its address — not to whatever the tab shows now.
       const { tabId: pageTab, rawUrl: pageUrl } = outcome.page
+      if (toolbarTabRef.current === pageTab) {
+        toolbarDocRef.current = { tabId: pageTab, url: pageUrl }
+      }
       setDevReport((current) => (current && !onPage(current, pageTab, pageUrl) ? null : current))
       setTextChanges((current) => (current && !onPage(current, pageTab, pageUrl) ? null : current))
       setInsights((current) => insightsForTab(current, pageTab, pageUrl))
@@ -995,84 +1066,21 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
       )
       return outcome.page
     },
-    [api, readPage, releasePicks, releaseMeasurements, offerCaptureAccess]
+    [api, now, readPage, releasePicks, releaseMeasurements, offerCaptureAccess]
   )
-
-  const grantCaptureAccess = useCallback(async () => {
-    const request = captureAccessRef.current
-    if (!request || grantingCaptureAccess) return
-    setGrantingCaptureAccess(true)
-    try {
-      // Called directly from the button's gesture, before any asynchronous read.
-      const granted = await api.requestPermissions(
-        request.kind === "identify"
-          ? { permissions: ["tabs"] }
-          : { origins: [`${request.origin}/*`] }
-      )
-      if (captureAccessRef.current !== request) return
-      if (!granted) {
-        setSubmitError(
-          request.kind === "identify"
-            ? api.message("captureIdentifyDenied")
-            : api.message("captureAccessDenied")
-        )
-        return
-      }
-      const tab =
-        request.tabId === undefined ? await api.activeTab() : await api.tabById(request.tabId)
-      if (captureAccessRef.current !== request) return
-      if (!tab) {
-        offerCaptureAccess(null)
-        setSubmitError(api.message("captureAccessChanged"))
-        return
-      }
-      const decision = normalizeCaptureUrl(tab.url)
-      if (!decision.ok || isBlockedUrl(tab.url, preferences.blockedHosts)) {
-        offerCaptureAccess(null)
-        setSubmitError(api.message(decision.ok ? "captureBlocked" : "captureRestricted"))
-        return
-      }
-      const origin = new URL(decision.url).origin
-      if (request.kind === "identify") {
-        // A second explicit click authorizes the now-visible site. Never ask
-        // for all sites or chain a second permission prompt after an await.
-        offerCaptureAccess({ ...request, kind: "site", tabId: tab.id, origin })
-        setSubmitError(api.message("captureSiteIdentified"))
-        return
-      }
-      if (origin !== request.origin) {
-        offerCaptureAccess(null)
-        setSubmitError(api.message("captureAccessChanged"))
-        return
-      }
-      await runCapture(request.scope, request.tabId, {
-        ...(request.link ? { link: request.link } : {}),
-        ...(request.image ? { image: request.image } : {}),
-      })
-    } catch {
-      if (captureAccessRef.current === request)
-        setSubmitError(
-          request.kind === "identify"
-            ? api.message("captureIdentifyDenied")
-            : api.message("captureAccessDenied")
-        )
-    } finally {
-      setGrantingCaptureAccess(false)
-    }
-  }, [api, grantingCaptureAccess, offerCaptureAccess, runCapture, preferences.blockedHosts])
 
   /**
    * Fetch a right-clicked image's bytes as an attachment, when the Host takes
-   * attachments and the browser lets the extension read that address. When it
-   * does not — no grant for the image's site — the image still goes as its
-   * address in the context, and the panel says the file itself is not attached.
+   * attachments and the browser lets the extension read that address. Bound to
+   * `ownerCapture` so a late fetch never attaches to a different page (U01).
    */
   const attachImageFromUrl = useCallback(
-    async (url: string) => {
+    async (url: string, ownerCapture?: CapturedPage | null) => {
       if (!featuresRef.current.includes("attachments")) return
       const limits = resolveBrowserContextLimits(limitsRef.current)
       try {
         const fetched = await api.fetchBytes(url, limits.attachmentBytes)
+        if (ownerCapture && capturedRef.current !== ownerCapture) return
         const mediaType = sniffMediaType(fetched.bytes, fetched.mediaType)
         if (
           !BROWSER_ATTACHMENT_MEDIA_TYPES.includes(mediaType) ||
@@ -1097,31 +1105,158 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
               ]
         )
       } catch {
-        setSubmitError(api.message("attachImageUnreadable"))
+        if (!ownerCapture || capturedRef.current === ownerCapture) {
+          setSubmitError(api.message("attachImageUnreadable"))
+        }
       }
     },
     [api]
   )
 
+  const grantCaptureAccess = useCallback(async () => {
+    const request = captureAccessRef.current
+    if (!request || grantingCaptureAccess) return
+    if (now() - request.createdAt > CAPTURE_REQUEST_TTL_MS) {
+      offerCaptureAccess(null)
+      setSubmitError(api.message("captureAccessExpired"))
+      return
+    }
+    setGrantingCaptureAccess(true)
+    try {
+      // Called directly from the button's gesture, before any asynchronous read.
+      const granted = await api.requestPermissions(
+        request.kind === "identify"
+          ? { permissions: ["tabs"] }
+          : { origins: [`${request.origin}/*`] }
+      )
+      if (captureAccessRef.current !== request) return
+      if (!granted) {
+        setSubmitError(
+          request.kind === "identify"
+            ? api.message("captureIdentifyDenied")
+            : api.message("captureAccessDenied")
+        )
+        return
+      }
+      if (now() - request.createdAt > CAPTURE_REQUEST_TTL_MS) {
+        offerCaptureAccess(null)
+        setSubmitError(api.message("captureAccessExpired"))
+        return
+      }
+      const tab =
+        request.tabId === undefined ? await api.activeTab() : await api.tabById(request.tabId)
+      if (captureAccessRef.current !== request) return
+      if (!tab) {
+        offerCaptureAccess(null)
+        setSubmitError(api.message("captureAccessChanged"))
+        return
+      }
+      const decision = normalizeCaptureUrl(tab.url)
+      if (!decision.ok || isBlockedUrl(tab.url, preferences.blockedHosts)) {
+        offerCaptureAccess(null)
+        setSubmitError(api.message(decision.ok ? "captureBlocked" : "captureRestricted"))
+        return
+      }
+      if (request.expectedUrl && tab.url !== request.expectedUrl) {
+        offerCaptureAccess(null)
+        setSubmitError(api.message("captureAccessChanged"))
+        return
+      }
+      const origin = new URL(decision.url).origin
+      if (request.kind === "identify") {
+        // A second explicit click authorizes the now-visible site. Never ask
+        // for all sites or chain a second permission prompt after an await.
+        offerCaptureAccess({
+          ...request,
+          kind: "site",
+          tabId: tab.id,
+          origin,
+          expectedUrl: tab.url,
+          createdAt: now(),
+        })
+        setSubmitError(api.message("captureSiteIdentified"))
+        return
+      }
+      if (origin !== request.origin) {
+        offerCaptureAccess(null)
+        setSubmitError(api.message("captureAccessChanged"))
+        return
+      }
+      // Clear before resuming so the follow-up intent executes at most once.
+      offerCaptureAccess(null)
+      const captured = await runCapture(
+        request.scope,
+        tab.id,
+        {
+          ...(request.link ? { link: request.link } : {}),
+          ...(request.image ? { image: request.image } : {}),
+        },
+        { expectedUrl: request.expectedUrl }
+      )
+      if (!captured) return
+      // Re-verify the tab stayed on the same document before running follow-up.
+      const liveTab = await api.tabById(tab.id).catch(() => null)
+      if (liveTab && liveTab.url !== captured.rawUrl) {
+        setSubmitError(api.message("captureNavigated"))
+        return
+      }
+      if (request.targetView) setView(request.targetView)
+      const followUp = request.followUp
+      if (!followUp) return
+      switch (followUp.kind) {
+        case "pick":
+          await startPickRef.current?.(tab.id)
+          return
+        case "measure":
+          await startMeasureRef.current?.(tab.id)
+          return
+        case "text":
+          await startTextEditingRef.current?.(tab.id)
+          return
+        case "quick-action":
+          setInstruction(quickActionInstruction(followUp.action, api.message))
+          return
+        case "instruction":
+          setInstruction(followUp.text)
+          return
+        case "attach-image":
+          await attachImageFromUrl(followUp.url, captured)
+          return
+      }
+    } catch {
+      if (captureAccessRef.current === request)
+        setSubmitError(
+          request.kind === "identify"
+            ? api.message("captureIdentifyDenied")
+            : api.message("captureAccessDenied")
+        )
+    } finally {
+      setGrantingCaptureAccess(false)
+    }
+  }, [
+    api,
+    attachImageFromUrl,
+    grantingCaptureAccess,
+    now,
+    offerCaptureAccess,
+    preferences.blockedHosts,
+    runCapture,
+    setView,
+  ])
+
   /**
-   * Act on a capture the background worker recorded, if there is one.
-   *
-   * Consumed immediately: leaving it in storage would re-capture on every
-   * panel open, which is precisely the "reads the page without being asked"
-   * behaviour the design forbids. `isCancelled` is checked after the read and
-   * before the request is consumed, so a torn-down effect leaves the request
-   * for the next one rather than eating it.
+   * Act on a window-scoped capture handoff claimed atomically from the worker
+   * (U09, U14). Never reads or leaves payloads in `chrome.storage.local`.
    */
   const consumeCaptureRequest = useCallback(
     async (isCancelled: () => boolean) => {
-      const request: CaptureRequest | null = parseCaptureRequest(
-        await api.read<unknown>(CAPTURE_REQUEST_KEY)
-      )
+      if (isCancelled()) return
+      const request: CaptureRequest | null = await api.claimCaptureRequest().catch(() => null)
       if (!request || isCancelled()) return
-      const identity = `${request.tabId}:${request.mode}:${request.requestedAt}`
+      const identity =
+        request.requestId ?? `${request.tabId}:${request.mode}:${request.requestedAt}`
       if (consumedCaptureRef.current === identity) return
       consumedCaptureRef.current = identity
-      await api.remove([CAPTURE_REQUEST_KEY])
       if (!isFreshCaptureRequest(request, now())) return
       const scopeFor: Record<CaptureRequest["mode"], CaptureScope> = {
         auto: "auto",
@@ -1132,34 +1267,54 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
         image: "auto",
         inspect: "auto",
       }
-      const captured = await runCapture(scopeFor[request.mode], request.tabId, {
-        ...(request.linkUrl
-          ? {
-              link: {
-                url: request.linkUrl,
-                ...(request.linkText ? { text: request.linkText } : {}),
-              },
-            }
-          : {}),
-        ...(request.srcUrl ? { image: { url: request.srcUrl } } : {}),
-      })
+      const targetView: "send" | "inspect" = request.mode === "inspect" ? "inspect" : "send"
+      const followUp: CaptureFollowUp | undefined =
+        request.mode === "inspect"
+          ? { kind: "pick" }
+          : request.quickAction
+            ? { kind: "quick-action", action: request.quickAction }
+            : request.instruction
+              ? { kind: "instruction", text: request.instruction }
+              : request.srcUrl
+                ? { kind: "attach-image", url: request.srcUrl }
+                : undefined
+      // Switch to the target view up front so any in-place permission prompt
+      // appears right where the user asked to work (U05).
+      setView(targetView)
+      const captured = await runCapture(
+        scopeFor[request.mode],
+        request.tabId,
+        {
+          ...(request.linkUrl
+            ? {
+                link: {
+                  url: request.linkUrl,
+                  ...(request.linkText ? { text: request.linkText } : {}),
+                },
+              }
+            : {}),
+          ...(request.srcUrl ? { image: { url: request.srcUrl } } : {}),
+        },
+        {
+          ...(request.pageUrl ? { expectedUrl: request.pageUrl } : {}),
+          ...(followUp ? { followUp } : {}),
+          targetView,
+        }
+      )
       if (!captured) return
-      // Show what the gesture asked for, whichever tab was open.
-      setView(request.mode === "inspect" ? "inspect" : "send")
       // The picker starts on the page the gesture named, under its grant.
       if (request.mode === "inspect") await startPickRef.current?.(request.tabId)
       if (request.quickAction)
         setInstruction(quickActionInstruction(request.quickAction, api.message))
       else if (request.instruction) setInstruction(request.instruction)
-      if (request.srcUrl) await attachImageFromUrl(request.srcUrl)
+      if (request.srcUrl) await attachImageFromUrl(request.srcUrl, captured)
     },
     [api, now, runCapture, attachImageFromUrl, setView]
   )
 
   // Pick up a recorded capture once the panel is connected — and keep picking
-  // them up while it stays open. Reading only on mount meant a context-menu
-  // click made while the panel was already showing did nothing until the
-  // panel was closed and opened again.
+  // them up while it stays open. The worker holds handoffs per window in
+  // session storage and hands each one out at most once via `claimCaptureRequest`.
   const ready = state.kind === "ready" || state.kind === "local"
   useEffect(() => {
     if (!ready) return
@@ -1169,8 +1324,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
       void consumeCaptureRequest(isCancelled).catch(() => undefined)
     }
     pickUp()
-    const stop = api.onStorageChange(CAPTURE_REQUEST_KEY, (value) => {
-      // The panel's own removal arrives here too, as `null`.
+    const stop = api.onSessionChange(CAPTURE_HANDOFFS_KEY, (value) => {
       if (value !== null) pickUp()
     })
     return () => {
@@ -2119,15 +2273,87 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     []
   )
 
+  /**
+   * Unified source tab & document resolver for page tools (U10).
+   *
+   * When invoked from a floating toolbar (`explicitTabId !== undefined`), NEVER
+   * falls back to the currently captured draft tab: resolves `explicitTabId`
+   * directly, checks it hasn't navigated away from the toolbar's document, and
+   * refuses to act if the panel's draft now belongs to a different page.
+   */
+  const resolveToolTarget = useCallback(
+    async (explicitTabId?: number, followUp?: CaptureFollowUp): Promise<TabRef | null> => {
+      if (explicitTabId !== undefined) {
+        const tab = await api.tabById(explicitTabId).catch(() => null)
+        if (!tab) {
+          setSubmitError(api.message("toolbarTargetStale"))
+          return null
+        }
+        const toolbarDoc = toolbarDocRef.current
+        if (toolbarDoc && toolbarDoc.tabId === explicitTabId && tab.url !== toolbarDoc.url) {
+          setSubmitError(api.message("toolbarTargetStale"))
+          return null
+        }
+        const draft = capturedRef.current
+        if (draft !== null && (draft.tabId !== tab.id || draft.rawUrl !== tab.url)) {
+          setSubmitError(api.message("toolbarTargetStale"))
+          return null
+        }
+        if (!normalizeCaptureUrl(tab.url).ok) {
+          setSubmitError(api.message("captureRestricted"))
+          return null
+        }
+        if (isBlockedUrl(tab.url, preferences.blockedHosts)) {
+          setSubmitError(api.message("captureBlocked"))
+          return null
+        }
+        return tab
+      }
+      const known = captured0?.tabId
+      const tab = known !== undefined ? await api.tabById(known) : await api.activeTab()
+      if (!tab) {
+        offerCaptureAccess({
+          kind: "identify",
+          ...(known !== undefined ? { tabId: known } : {}),
+          scope: "auto",
+          createdAt: now(),
+          ...(followUp ? { followUp } : {}),
+        })
+        setSubmitError(api.message("captureNoGrant"))
+        return null
+      }
+      return tab
+    },
+    [api, captured0, now, offerCaptureAccess, preferences.blockedHosts]
+  )
+
   const onAttach = useCallback(
-    async (action: AttachAction) => {
+    async (action: AttachAction, explicitTabId?: number) => {
       setSubmitError(null)
       setAttachBusy(action)
       try {
-        const tab = await attachmentTab()
+        const tab =
+          explicitTabId !== undefined
+            ? await resolveToolTarget(explicitTabId)
+            : await attachmentTab()
         if (!tab) {
-          setSubmitError(api.message("captureNoGrant"))
+          if (explicitTabId === undefined) setSubmitError(api.message("captureNoGrant"))
           return
+        }
+        const sourceTabId = tab.id
+        const sourceUrl = tab.url
+        const sourceCapture = capturedRef.current
+        const isSourceStillValid = async (): Promise<boolean> => {
+          if (capturedRef.current !== sourceCapture) return false
+          if (
+            capturedRef.current !== null &&
+            (capturedRef.current.tabId !== sourceTabId || capturedRef.current.rawUrl !== sourceUrl)
+          ) {
+            return false
+          }
+          const live = await api.tabById(sourceTabId).catch(() => null)
+          if (live && live.url !== sourceUrl) return false
+          return true
         }
         const limits = resolveBrowserContextLimits(limitsRef.current)
         if (action === "pdf") {
@@ -2144,7 +2370,15 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
             setSubmitError(api.message("pagesOriginDenied"))
             return
           }
+          if (!(await isSourceStillValid())) {
+            setSubmitError(api.message("toolbarTargetStale"))
+            return
+          }
           const fetched = await api.fetchBytes(tab.url, limits.attachmentBytes)
+          if (!(await isSourceStillValid())) {
+            setSubmitError(api.message("toolbarTargetStale"))
+            return
+          }
           if (sniffMediaType(fetched.bytes, fetched.mediaType) !== "application/pdf") {
             setSubmitError(api.message("attachPdfUnreadable"))
             return
@@ -2160,6 +2394,10 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
         }
         if (action === "full-page") {
           const shot = await captureFullPage(api, tab, sleep)
+          if (!(await isSourceStillValid())) {
+            setSubmitError(api.message("toolbarTargetStale"))
+            return
+          }
           const attachment = screenshotAttachment(
             crypto.randomUUID(),
             shot.base64,
@@ -2171,8 +2409,17 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
           return
         }
         const visible = await captureVisible(api, tab, sleep)
+        if (!(await isSourceStillValid())) {
+          setSubmitError(api.message("toolbarTargetStale"))
+          return
+        }
         if (action === "region") {
-          setRegionSource(visible)
+          setRegionSource({
+            src: visible,
+            tabId: sourceTabId,
+            pageUrl: sourceUrl,
+            capture: sourceCapture,
+          })
           return
         }
         const shot = screenshotAttachment(
@@ -2194,7 +2441,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
         setAttachBusy(null)
       }
     },
-    [addAttachment, api, attachmentTab, now, sleep]
+    [addAttachment, api, attachmentTab, now, resolveToolTarget, sleep]
   )
 
   const onRegionChosen = useCallback(
@@ -2202,8 +2449,16 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
       const source = regionSource
       setRegionSource(null)
       if (!source) return
+      if (capturedRef.current !== source.capture) {
+        setSubmitError(api.message("toolbarTargetStale"))
+        return
+      }
       try {
-        const base64 = await api.cropImage(source, rect)
+        const base64 = await api.cropImage(source.src, rect)
+        if (capturedRef.current !== source.capture) {
+          setSubmitError(api.message("toolbarTargetStale"))
+          return
+        }
         addAttachment(screenshotAttachment(crypto.randomUUID(), base64, now(), "region"))
       } catch {
         setSubmitError(api.message("attachFailed"))
@@ -2324,13 +2579,14 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
    */
   /**
    * The capture a page tool's result belongs to: the one in the panel when it
-   * shows this tab as it is now, otherwise a fresh one of it.
+   * shows this tab as it is now, otherwise a fresh one of it (preserving the
+   * tool's follow-up intent if a permission prompt is needed — U05).
    */
   const ensureCapture = useCallback(
-    async (tab: TabRef): Promise<CapturedPage | null> =>
+    async (tab: TabRef, followUp?: CaptureFollowUp): Promise<CapturedPage | null> =>
       captured0 && captured0.tabId === tab.id && captured0.rawUrl === tab.url
         ? captured0
-        : runCapture("auto", tab.id),
+        : runCapture("auto", tab.id, {}, followUp ? { followUp } : {}),
     [captured0, runCapture]
   )
 
@@ -2385,13 +2641,9 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
         setSubmitError(api.message("inspectFull"))
         return
       }
-      const known = tabId ?? captured0?.tabId
-      const tab = known !== undefined ? await api.tabById(known) : await api.activeTab()
-      if (!tab) {
-        setSubmitError(api.message("captureNoGrant"))
-        return
-      }
-      if (!(await ensureCapture(tab))) return
+      const tab = await resolveToolTarget(tabId, { kind: "pick" })
+      if (!tab) return
+      if (!(await ensureCapture(tab, { kind: "pick" }))) return
       setPointing("pick")
       setPickingTab(tab.id)
       try {
@@ -2423,7 +2675,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
         setPickingTab(null)
       }
     },
-    [addPick, api, captured0, ensureCapture]
+    [addPick, api, ensureCapture, resolveToolTarget]
   )
   useEffect(() => {
     startPickRef.current = startPick
@@ -2456,47 +2708,49 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
    * anchors, the second measures; Shift-click keeps measuring from the same
    * anchor. Belongs to a captured page, like a pick.
    */
-  const startMeasure = useCallback(async () => {
-    setSubmitError(null)
-    if (measurementsRef.current.length >= MAX_MEASUREMENTS) {
-      setSubmitError(api.message("measureFull"))
-      return
-    }
-    const known = captured0?.tabId
-    const tab = known !== undefined ? await api.tabById(known) : await api.activeTab()
-    if (!tab) {
-      setSubmitError(api.message("captureNoGrant"))
-      return
-    }
-    if (!(await ensureCapture(tab))) return
-    setPointing("measure")
-    setPickingTab(tab.id)
-    try {
-      await api.activateTab(tab.id).catch(() => undefined)
-      const hints = {
-        hint: api.message("measureHint"),
-        anchorHint: api.message("measureAnchorHint"),
+  const startMeasure = useCallback(
+    async (tabId?: number) => {
+      setSubmitError(null)
+      if (measurementsRef.current.length >= MAX_MEASUREMENTS) {
+        setSubmitError(api.message("measureFull"))
+        return
       }
-      let count = measurementsRef.current.length
-      let anchorId: string | undefined
-      for (;;) {
-        const result = await api.measureElements(tab.id, hints, anchorId)
-        if (!result) return
-        addMeasurement(tab, result)
-        count++
-        if (!result.more) return
-        if (count >= MAX_MEASUREMENTS) {
-          setSubmitError(api.message("measureFull"))
-          return
+      const tab = await resolveToolTarget(tabId, { kind: "measure" })
+      if (!tab) return
+      if (!(await ensureCapture(tab, { kind: "measure" }))) return
+      setPointing("measure")
+      setPickingTab(tab.id)
+      try {
+        await api.activateTab(tab.id).catch(() => undefined)
+        const hints = {
+          hint: api.message("measureHint"),
+          anchorHint: api.message("measureAnchorHint"),
         }
-        anchorId = result.from.elementId
+        let count = measurementsRef.current.length
+        let anchorId: string | undefined
+        for (;;) {
+          const result = await api.measureElements(tab.id, hints, anchorId)
+          if (!result) return
+          addMeasurement(tab, result)
+          count++
+          if (!result.more) return
+          if (count >= MAX_MEASUREMENTS) {
+            setSubmitError(api.message("measureFull"))
+            return
+          }
+          anchorId = result.from.elementId
+        }
+      } catch {
+        setSubmitError(api.message("measureFailed"))
+      } finally {
+        setPickingTab(null)
       }
-    } catch {
-      setSubmitError(api.message("measureFailed"))
-    } finally {
-      setPickingTab(null)
-    }
-  }, [addMeasurement, api, captured0, ensureCapture])
+    },
+    [addMeasurement, api, ensureCapture, resolveToolTarget]
+  )
+  useEffect(() => {
+    startMeasureRef.current = startMeasure
+  }, [startMeasure])
 
   /** Draw a measurement on the page again, and take its numbers as they are now. */
   const showMeasurement = useCallback(
@@ -2560,26 +2814,28 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
    * Make the page's words editable where they are (Design Mode). The edits
    * belong to a captured page, like a pick; "Done" reads them back.
    */
-  const startTextEditing = useCallback(async () => {
-    setSubmitError(null)
-    const known = captured0?.tabId
-    const tab = known !== undefined ? await api.tabById(known) : await api.activeTab()
-    if (!tab) {
-      setSubmitError(api.message("captureNoGrant"))
-      return
-    }
-    const page = await ensureCapture(tab)
-    if (!page) return
-    try {
-      await api.activateTab(tab.id).catch(() => undefined)
-      await api.editPageText(tab.id, api.message("textEditHint"))
-      textEditingTabRef.current = tab.id
-      textEditingUrlRef.current = page.rawUrl
-      setTextEditingTab(tab.id)
-    } catch {
-      setSubmitError(api.message("textEditFailed"))
-    }
-  }, [api, captured0, ensureCapture])
+  const startTextEditing = useCallback(
+    async (tabId?: number) => {
+      setSubmitError(null)
+      const tab = await resolveToolTarget(tabId, { kind: "text" })
+      if (!tab) return
+      const page = await ensureCapture(tab, { kind: "text" })
+      if (!page) return
+      try {
+        await api.activateTab(tab.id).catch(() => undefined)
+        await api.editPageText(tab.id, api.message("textEditHint"))
+        textEditingTabRef.current = tab.id
+        textEditingUrlRef.current = page.rawUrl
+        setTextEditingTab(tab.id)
+      } catch {
+        setSubmitError(api.message("textEditFailed"))
+      }
+    },
+    [api, ensureCapture, resolveToolTarget]
+  )
+  useEffect(() => {
+    startTextEditingRef.current = startTextEditing
+  }, [startTextEditing])
 
   /** Leave editing: keep the edits and read them back, or unwind them all. */
   const stopTextEditing = useCallback(
@@ -2731,10 +2987,17 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
    * UiToolbar); what it changed joins the pick's style edits.
    */
   const adjustPick = useCallback(
-    async (elementId: string) => {
+    async (elementId: string, explicitTabId?: number) => {
       const pick = picksRef.current.find((entry) => entry.elementId === elementId)
       if (!pick) return
       setSubmitError(null)
+      if (explicitTabId !== undefined) {
+        const verified = await resolveToolTarget(explicitTabId)
+        if (!verified || verified.id !== pick.tabId || verified.url !== pick.pageUrl) {
+          setSubmitError(api.message("toolbarTargetStale"))
+          return
+        }
+      }
       const tab = await api.tabById(pick.tabId)
       if (!tab) {
         markDetached(elementId, true)
@@ -2762,7 +3025,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
         setPickBusy(null)
       }
     },
-    [api, markDetached, updatePick]
+    [api, markDetached, resolveToolTarget, updatePick]
   )
 
   const finishAdjust = useCallback(() => {
@@ -2779,6 +3042,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
         else cancelPick()
       }
       void api.setPageToolbar(toolbarTab, null).catch(() => undefined)
+      toolbarDocRef.current = null
       setToolbarTab(null)
       return
     }
@@ -2787,8 +3051,10 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     if (!tab || !state) return
     try {
       await api.activateTab(tab.id).catch(() => undefined)
-      if (await api.setPageToolbar(tab.id, state)) setToolbarTab(tab.id)
-      else setSubmitError(api.message("toolbarFailed"))
+      if (await api.setPageToolbar(tab.id, state)) {
+        toolbarDocRef.current = { tabId: tab.id, url: tab.url }
+        setToolbarTab(tab.id)
+      } else setSubmitError(api.message("toolbarFailed"))
     } catch {
       setSubmitError(api.message("toolbarFailed"))
     }
@@ -3286,12 +3552,21 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     }
   }, [eyedrop])
 
-  /** Another tab, read whole, for the same submission. */
+  /** Another tab, read whole, for the same submission (cancellable via `signal`, U13). */
   const addExtraPage = useCallback(
-    async (tab: TabRef) => {
+    async (tab: TabRef, signal?: AbortSignal) => {
+      const sentDraftEpoch = draftEpochRef.current
+      const sentCapture = capturedRef.current
+      if (signal?.aborted) return
       const outcome = await readPage(tab, "page")
+      if (signal?.aborted) return
+      if (draftEpochRef.current !== sentDraftEpoch || capturedRef.current !== sentCapture) return
       if (!outcome.ok) throw new Error(outcome.message)
-      setExtraPages((current) => [...current, outcome.page])
+      setExtraPages((current) =>
+        current.some((page) => page.tabId === outcome.page.tabId)
+          ? current
+          : [...current, outcome.page]
+      )
     },
     [readPage]
   )
@@ -3442,6 +3717,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
   const toolbarPicks = picks.filter((pick) => pick.tabId === toolbarTab)
   const canShot =
     captured0 !== null &&
+    captured0.tabId === toolbarTab &&
     hasFeature(captureCapability, "attachments") &&
     attachments.length < resolveBrowserContextLimits(captureCapability.limits).maxAttachments
   const toolbarState: ToolbarState = {
@@ -3487,46 +3763,49 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
   // Text editing must finish before another tool takes over. A pointing
   // pass ends on a second press, keeping an adjustment's changes.
   useEffect(() => {
-    toolbarActionRef.current = async (action, tabId) => {
-      if (tabId !== toolbarTabRef.current) return
-      if (stoppingTextRef.current) return
-      if (textEditingTabRef.current !== null) {
-        if (!(await stopTextEditing(true))) return
-        if (tabId !== toolbarTabRef.current || action === "text") return
-      }
-      if (action === "close") {
+    toolbarActionRef.current = (action, tabId) => {
+      void (async () => {
+        if (tabId !== toolbarTabRef.current) return
+        if (stoppingTextRef.current) return
+        if (textEditingTabRef.current !== null) {
+          if (!(await stopTextEditing(true))) return
+          if (tabId !== toolbarTabRef.current || action === "text") return
+        }
+        if (action === "close") {
+          if (pickingTab !== null) {
+            if (pointing === "adjust") finishAdjust()
+            else cancelPick()
+          }
+          void api.setPageToolbar(tabId, null).catch(() => undefined)
+          toolbarDocRef.current = null
+          setToolbarTab(null)
+          return
+        }
         if (pickingTab !== null) {
           if (pointing === "adjust") finishAdjust()
           else cancelPick()
-        }
-        void api.setPageToolbar(tabId, null).catch(() => undefined)
-        setToolbarTab(null)
-        return
-      }
-      if (pickingTab !== null) {
-        if (pointing === "adjust") finishAdjust()
-        else cancelPick()
-        return
-      }
-      switch (action) {
-        case "pick":
-          void startPick(tabId)
-          return
-        case "measure":
-          void startMeasure()
-          return
-        case "adjust": {
-          const last = picksRef.current.filter((pick) => pick.tabId === tabId).at(-1)
-          if (last) void adjustPick(last.elementId)
           return
         }
-        case "text":
-          void startTextEditing()
-          return
-        case "shot":
-          void onAttach("markup")
-          return
-      }
+        switch (action) {
+          case "pick":
+            void startPick(tabId)
+            return
+          case "measure":
+            void startMeasure(tabId)
+            return
+          case "adjust": {
+            const last = picksRef.current.filter((pick) => pick.tabId === tabId).at(-1)
+            if (last) void adjustPick(last.elementId, tabId)
+            return
+          }
+          case "text":
+            void startTextEditing(tabId)
+            return
+          case "shot":
+            void onAttach("markup", tabId)
+            return
+        }
+      })()
     }
   })
 
@@ -3815,9 +4094,31 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
           </p>
         </ActivityStrip>
       ) : null}
-      {submitError && !captureAccess ? (
+      {submitError ? (
         <Alert variant="destructive" data-testid="submit-error">
-          <AlertDescription>{submitError}</AlertDescription>
+          <AlertDescription className={captureAccess ? "space-y-2" : undefined}>
+            <p>{submitError}</p>
+            {captureAccess ? (
+              <>
+                <p className="break-words [overflow-wrap:anywhere]">
+                  {captureAccess.kind === "site"
+                    ? api.message("captureAccessHint", [captureAccess.origin])
+                    : api.message("captureIdentifyHint")}
+                </p>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-auto min-h-8 max-w-full whitespace-normal py-2"
+                  disabled={grantingCaptureAccess}
+                  onClick={() => void grantCaptureAccess()}
+                >
+                  {grantingCaptureAccess
+                    ? api.message("attachWorking")
+                    : api.message("captureAllowSite")}
+                </Button>
+              </>
+            ) : null}
+          </AlertDescription>
         </Alert>
       ) : null}
     </>
@@ -3827,7 +4128,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     pickingTab !== null ||
     textEditingTab !== null ||
     (recording !== null && view !== "tools") ||
-    Boolean(submitError && !captureAccess)
+    Boolean(submitError)
 
   const sendPanel = (
     <>
@@ -3962,7 +4263,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
               regionSource ? (
                 <RegionCropper
                   api={api}
-                  src={regionSource}
+                  src={regionSource.src}
                   onCancel={() => setRegionSource(null)}
                   onConfirm={(rect) => void onRegionChosen(rect)}
                 />
@@ -4142,29 +4443,6 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
             </p>
           </>
         )}
-        {submitError && captureAccess ? (
-          <Alert variant="destructive" data-testid="submit-error">
-            <AlertDescription className="space-y-2">
-              <p>{submitError}</p>
-              <p className="break-words [overflow-wrap:anywhere]">
-                {captureAccess.kind === "site"
-                  ? api.message("captureAccessHint", [captureAccess.origin])
-                  : api.message("captureIdentifyHint")}
-              </p>
-              <Button
-                variant="outline"
-                size="sm"
-                className="h-auto min-h-8 max-w-full whitespace-normal py-2"
-                disabled={grantingCaptureAccess}
-                onClick={() => void grantCaptureAccess()}
-              >
-                {grantingCaptureAccess
-                  ? api.message("attachWorking")
-                  : api.message("captureAllowSite")}
-              </Button>
-            </AlertDescription>
-          </Alert>
-        ) : null}
       </PanelSection>
 
       {hostCapability ? (

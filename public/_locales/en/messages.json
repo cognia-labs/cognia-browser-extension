@@ -396,6 +396,15 @@
   "captureAccessChanged": {
     "message": "The tab was closed or moved to another site. Capture the current page again."
   },
+  "captureNavigated": {
+    "message": "This page navigated while capturing. Capture the current page again."
+  },
+  "captureAccessExpired": {
+    "message": "That capture request expired. Try the action again on the page."
+  },
+  "toolbarTargetStale": {
+    "message": "This floating toolbar belongs to a different page. Capture that page first."
+  },
   "captureReadFailed": {
     "message": "Could not read this page. Reload the page and try again. Browser-internal pages and extension stores cannot be captured."
   },

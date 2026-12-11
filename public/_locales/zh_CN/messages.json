@@ -396,6 +396,15 @@
   "captureAccessChanged": {
     "message": "标签页已关闭或已跳转到其他站点，请重新采集当前页面。"
   },
+  "captureNavigated": {
+    "message": "采集期间页面已跳转。请重新采集当前页面。"
+  },
+  "captureAccessExpired": {
+    "message": "该采集请求已过期，请在页面上重新触发该操作。"
+  },
+  "toolbarTargetStale": {
+    "message": "此浮动工具栏属于另一个页面，请先采集该页面。"
+  },
   "captureReadFailed": {
     "message": "无法读取此页面，请刷新页面后重试。浏览器内部页面和扩展商店页面不支持采集。"
   },

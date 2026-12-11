@@ -51,8 +51,17 @@ import {
   type RecordingCommand,
 } from "../recordings/controller"
 import { SESSION_KEYS, STORAGE_KEYS } from "../browser-api"
+import {
+  CAPTURE_HANDOFFS_KEY,
+  CAPTURE_REQUEST_KEY,
+  addCaptureHandoff,
+  claimCaptureHandoff,
+  parseCaptureHandoffs,
+  shouldOfferCaptureMenu,
+  type CaptureRequest,
+} from "../capture/capture-request"
 import type { HostClient, PairingRecord } from "../client"
-import { parsePreferences, type ExtensionPreferences } from "../preferences"
+import { isBlockedUrl, parsePreferences, type ExtensionPreferences } from "../preferences"
 import {
   EMPTY_SNAPSHOT,
   STATUS_SNAPSHOT_KEY,
@@ -150,6 +159,24 @@ export function createWorker(deps: WorkerDeps) {
   let refreshing: Promise<void> | null = null
   let refreshAgain = false
   let permissionChanges: Promise<unknown> = Promise.resolve()
+  let handoffQueue: Promise<unknown> = Promise.resolve()
+
+  const serializeHandoffs = <T>(work: () => Promise<T>): Promise<T> => {
+    const run = handoffQueue.then(work)
+    handoffQueue = run.catch(() => undefined)
+    return run
+  }
+
+  async function pruneCaptureHandoffs(): Promise<void> {
+    await serializeHandoffs(async () => {
+      const raw = await deps.session.get<unknown>(CAPTURE_HANDOFFS_KEY).catch(() => null)
+      if (!Array.isArray(raw)) return
+      const fresh = parseCaptureHandoffs(raw, deps.now())
+      if (fresh.length === raw.length) return
+      if (fresh.length === 0) await deps.session.remove(CAPTURE_HANDOFFS_KEY)
+      else await deps.session.set(CAPTURE_HANDOFFS_KEY, fresh)
+    }).catch(() => undefined)
+  }
 
   const pairingOwner = (record: PairingRecord | null) =>
     record ? `${record.baseUrl}#${record.deviceId}` : null
@@ -576,6 +603,51 @@ export function createWorker(deps: WorkerDeps) {
     },
 
     /**
+     * Record a gesture-triggered capture handoff in memory-only session storage,
+     * scoped by browser window and request id (U09, U14). Never writes payloads
+     * to `chrome.storage.local`.
+     */
+    recordCaptureRequest(request: CaptureRequest, url: string): Promise<boolean> {
+      return serializeHandoffs(async () => {
+        if (isBlockedUrl(url, preferences.blockedHosts)) return false
+        const current = parseCaptureHandoffs(
+          await deps.session.get<unknown>(CAPTURE_HANDOFFS_KEY).catch(() => null),
+          deps.now()
+        )
+        const enriched: CaptureRequest = {
+          ...request,
+          requestId: request.requestId ?? deps.newId(),
+          ...(shouldOfferCaptureMenu(url) && !request.pageUrl ? { pageUrl: url } : {}),
+        }
+        const next = addCaptureHandoff(current, enriched, deps.now())
+        await deps.session.set(CAPTURE_HANDOFFS_KEY, next)
+        return true
+      })
+    },
+
+    /**
+     * Atomically claim at most one fresh capture handoff for `windowId` from
+     * the side panel (U09). Consumed once inside the worker's serialized queue.
+     */
+    claimCaptureRequest(
+      windowId: number | undefined,
+      senderUrl: string | undefined
+    ): Promise<CaptureRequest | null> {
+      if (senderUrl?.split(/[?#]/)[0] !== deps.panelUrl) return Promise.resolve(null)
+      return serializeHandoffs(async () => {
+        const raw = await deps.session.get<unknown>(CAPTURE_HANDOFFS_KEY).catch(() => null)
+        const current = parseCaptureHandoffs(raw, deps.now())
+        const { claimed, remaining } = claimCaptureHandoff(current, windowId, deps.now())
+        const changed = claimed !== null || (Array.isArray(raw) && remaining.length !== raw.length)
+        if (changed) {
+          if (remaining.length === 0) await deps.session.remove(CAPTURE_HANDOFFS_KEY)
+          else await deps.session.set(CAPTURE_HANDOFFS_KEY, remaining)
+        }
+        return claimed
+      })
+    },
+
+    /**
      * An agent control message from either an owned tab's in-page bar or the
      * extension's own side panel (`sender.url === panelUrl`, no tab).
      */
@@ -618,6 +690,10 @@ export function createWorker(deps: WorkerDeps) {
     async start(): Promise<void> {
       preferences = parsePreferences(await deps.local.get(STORAGE_KEYS.preferences))
       localMode = (await deps.local.get(STORAGE_KEYS.localMode)) === true
+      // Remove any legacy local-storage capture request left on disk by an
+      // older build (U14) and drop expired session handoffs.
+      await deps.local.remove(CAPTURE_REQUEST_KEY).catch(() => undefined)
+      await pruneCaptureHandoffs()
       await loadPairing()
       // Session rules do not survive a browser restart; the stored ones do.
       await networkRules.sync().catch(() => undefined)
@@ -629,6 +705,7 @@ export function createWorker(deps: WorkerDeps) {
 
     async onAlarm(name: string): Promise<void> {
       if (name !== STATUS_ALARM) return
+      await pruneCaptureHandoffs()
       await refreshStatus()
     },
 

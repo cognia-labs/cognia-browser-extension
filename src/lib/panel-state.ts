@@ -39,6 +39,8 @@ export interface CapturedPage {
   /** Already normalized: credentials gone, query/fragment gone unless asked. */
   url: string
   rawUrl: string
+  /** Document identity stamped during capture, when available. */
+  documentId?: string
   /**
    * `truncated` is the plain text's cut; `markdownTruncated` the Markdown's,
    * which is longer and can be cut where the plain text was not. Whichever

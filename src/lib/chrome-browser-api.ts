@@ -16,6 +16,7 @@ import type { AgentPermissionMessage } from "./agent/site-permissions"
 import { blobToBase64, browserImageDeps, browserImageOps, dataUrlToBlob } from "./agent/image-ops"
 import { pageScrollMetrics, pageScrollTo } from "./agent/page-functions"
 import { PANEL_PORT, type BrowserApi, type PermissionRequest, type TabRef } from "./browser-api"
+import { parseCaptureRequest } from "./capture/capture-request"
 import { isYouTubeWatchUrl, readYouTubeTranscript } from "./capture/youtube-transcript"
 import { pageDesignOverlay, pageViewAfterPaint } from "./inspect/design-overlay"
 import { isToolbarMessage, pageToolbar, pageToolbarHidden } from "./inspect/page-toolbar"
@@ -337,6 +338,15 @@ export function createChromeBrowserApi(): BrowserApi {
         post: (message) => port.postMessage(message),
         disconnect: () => port.disconnect(),
       }
+    },
+
+    async claimCaptureRequest() {
+      const win = await chrome.windows.getCurrent().catch(() => null)
+      const result: unknown = await chrome.runtime.sendMessage({
+        kind: "cognia-capture-claim",
+        ...(win?.id !== undefined ? { windowId: win.id } : {}),
+      })
+      return parseCaptureRequest(result)
     },
 
     async recordingCommand(command) {
