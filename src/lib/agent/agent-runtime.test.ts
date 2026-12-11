@@ -611,4 +611,76 @@ describe("createAgentRuntime", () => {
       )
     ).resolves.toBe(false)
   })
+
+  it("releases pausing latch if tab ownership disappears before stop commits (F01)", async () => {
+    const h = harness()
+    await h.seed([5])
+    await h.runtime.permissions.setDecision("https://a.test", "always")
+    // Queue a slow first control so the second `stop` pre-registers `pausing`,
+    // then remove tab 5 before the second `stop` executes.
+    let releaseFirst!: () => void
+    jest.spyOn(h.browser, "run").mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseFirst = () => resolve(true as never)
+        })
+    )
+    const first = h.runtime.control(
+      { kind: "cognia-agent-control", session: "s1", action: "takeover" },
+      5
+    )
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const resume = h.runtime.control(
+      { kind: "cognia-agent-control", session: "s1", action: "resume" },
+      undefined,
+      { fromPanel: true }
+    )
+    // Queue a tab-scoped `stop` from tab 5, then remove tab 5 before `stop` executes.
+    const stop = h.runtime.control(
+      { kind: "cognia-agent-control", session: "s1", action: "stop" },
+      5
+    )
+    await h.runtime.tabRemoved(5)
+    releaseFirst()
+    await first
+    await expect(resume).resolves.toBe(true)
+    await expect(stop).resolves.toBe(false)
+    // `pausing` must NOT be permanently stuck!
+    await expect(h.runtime.execute("create_page", { session: "s1" }, 5_000)).resolves.toBeDefined()
+  })
+
+  it("prevents an older Stop cancel attempt from overwriting a newer retryHostStop outcome (F03)", async () => {
+    const h = harness()
+    await h.seed([5])
+    let finishFirst!: (outcome: HostCancelOutcome) => void
+    let call = 0
+    const runtime = createAgentRuntime({
+      networkRules: h.networkRules,
+      browser: h.browser,
+      local: h.local,
+      session: h.session,
+      now: () => 2_000,
+      sleep: async () => undefined,
+      newId: () => "q1",
+      onQuestion: () => undefined,
+      cancelConversation: async () => {
+        call += 1
+        if (call === 1) {
+          return new Promise<HostCancelOutcome>((resolve) => {
+            finishFirst = resolve
+          })
+        }
+        return "cancelled"
+      },
+    })
+    await runtime.sessions.updateSession("s1", 1_000, (s) => ({ ...s, tabIds: [5] }))
+    await runtime.control({ kind: "cognia-agent-control", session: "s1", action: "stop" }, 5)
+    // Newer retryHostStop confirms "cancelled" first.
+    await expect(runtime.retryHostStop("s1")).resolves.toBe("cancelled")
+    expect((await runtime.sessions.get("s1"))?.hostStop?.outcome).toBe("cancelled")
+    // Older hung Stop now fails late — must NOT overwrite "cancelled" with "failed".
+    finishFirst("failed")
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect((await runtime.sessions.get("s1"))?.hostStop?.outcome).toBe("cancelled")
+  })
 })

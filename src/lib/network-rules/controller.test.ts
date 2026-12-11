@@ -210,4 +210,27 @@ describe("a conversation's rules", () => {
       await rules.setAgentRules("s1", [{ match: "/ok", action: "fail" }, { match: "" }], [])
     ).toEqual({ ok: false, index: 1 })
   })
+
+  it("clears released tab rules even when tabUrl is empty and propagates sync errors from command (F02/F09)", async () => {
+    const { rules, fake, hold } = harness()
+    hold("s1", [5])
+    fake.state.urls.set(5, "https://shop.test/")
+    await rules.setAgentRules("s1", [{ match: "/a", action: "respond", status: 503 }], [])
+    // Release with empty string URL (mid-load): still clears tab 5 and keeps recentlyReleased.
+    hold("s1", [])
+    await rules.tabReleased("s1", 5, "")
+    expect(fake.state.pages.get(5)).toEqual([])
+    // Mid-load status update with empty URL does not drop recentlyReleased; final complete does.
+    await rules.tabUpdated(5, "", false)
+    await rules.tabUpdated(5, "https://shop.test/done", true)
+    expect(fake.state.pages.get(5)).toEqual([])
+
+    // Sync failure on command rejects instead of silently reporting applied (F09).
+    fake.browser.setPageScripts = async () => {
+      throw new Error("scripting unavailable")
+    }
+    await expect(
+      rules.command({ op: "add-group", name: "Fail", sites: ["fail.test"] })
+    ).rejects.toThrow("scripting unavailable")
+  })
 })

@@ -220,12 +220,12 @@ export function createNetworkRules(deps: NetworkRulesDeps) {
       if (!had) return
       recentlyReleased.add(tabId)
       await sync().catch(() => undefined)
-      const liveUrl = (await deps.browser.tabUrl(tabId).catch(() => null)) ?? url
+      const liveUrl = (await deps.browser.tabUrl(tabId).catch(() => null)) || url
       if (liveUrl) {
         await repaint([{ id: tabId, url: liveUrl }])
-      } else {
-        recentlyReleased.delete(tabId)
       }
+      // Keep `tabId` in `recentlyReleased` until the next `complete` navigation
+      // (or `tabRemoved`) even if `liveUrl` was temporarily empty mid-load (F02).
     },
 
     tabRemoved(tabId: number): void {
@@ -244,7 +244,9 @@ export function createNetworkRules(deps: NetworkRulesDeps) {
     async command(command: RuleCommand): Promise<RuleCommandResult> {
       const result = await store.apply(command)
       if (!result.ok) return result
-      await sync().catch(() => undefined)
+      // Let sync errors propagate so the panel distinguishes saved vs failed-to-apply
+      // instead of falsely reporting `applied` when script/DNR registration failed (F09).
+      await sync()
       // The browser's rules follow the sync; a page's simulated responses run
       // in the page, which loaded the old set. Removing a conversation's rule
       // in the panel takes it out of the pages it has open now, as setting and

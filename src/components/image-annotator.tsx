@@ -155,8 +155,40 @@ function ShapeView({
  * a marker removed from the list renumbers the rest, so the numbers the agent
  * reads always run 1, 2, 3.
  */
+function shapeBounds(shape: Shape): { minX: number; maxX: number; minY: number; maxY: number } {
+  switch (shape.kind) {
+    case "marker":
+      return { minX: shape.at.x, maxX: shape.at.x, minY: shape.at.y, maxY: shape.at.y }
+    case "box":
+    case "arrow":
+      return {
+        minX: Math.min(shape.from.x, shape.to.x),
+        maxX: Math.max(shape.from.x, shape.to.x),
+        minY: Math.min(shape.from.y, shape.to.y),
+        maxY: Math.max(shape.from.y, shape.to.y),
+      }
+    case "pen": {
+      const xs = shape.points.map((p) => p.x)
+      const ys = shape.points.map((p) => p.y)
+      return {
+        minX: Math.min(...xs),
+        maxX: Math.max(...xs),
+        minY: Math.min(...ys),
+        maxY: Math.max(...ys),
+      }
+    }
+  }
+}
+
+/**
+ * Translate a shape by `(dx, dy)` while clamping the group delta against the
+ * canvas bounds so hitting an edge slides cleanly without squashing the shape (U15).
+ */
 function moveShape(shape: Shape, dx: number, dy: number): Shape {
-  const shift = (p: Point): Point => ({ x: clamp01(p.x + dx), y: clamp01(p.y + dy) })
+  const b = shapeBounds(shape)
+  const clampedDx = Math.min(1 - b.maxX, Math.max(-b.minX, dx))
+  const clampedDy = Math.min(1 - b.maxY, Math.max(-b.minY, dy))
+  const shift = (p: Point): Point => ({ x: clamp01(p.x + clampedDx), y: clamp01(p.y + clampedDy) })
   switch (shape.kind) {
     case "marker":
       return { ...shape, at: shift(shape.at) }
@@ -168,9 +200,24 @@ function moveShape(shape: Shape, dx: number, dy: number): Shape {
   }
 }
 
+const MIN_SHAPE_SPAN = 0.02
+
 function resizeShape(shape: Shape, dx: number, dy: number): Shape {
-  if (shape.kind === "box" || shape.kind === "arrow") {
-    return { ...shape, to: { x: clamp01(shape.to.x + dx), y: clamp01(shape.to.y + dy) } }
+  if (shape.kind === "box") {
+    const nextX = clamp01(shape.to.x + dx)
+    const nextY = clamp01(shape.to.y + dy)
+    return {
+      ...shape,
+      to: {
+        x: Math.abs(nextX - shape.from.x) >= MIN_SHAPE_SPAN ? nextX : shape.to.x,
+        y: Math.abs(nextY - shape.from.y) >= MIN_SHAPE_SPAN ? nextY : shape.to.y,
+      },
+    }
+  }
+  if (shape.kind === "arrow") {
+    const next = { x: clamp01(shape.to.x + dx), y: clamp01(shape.to.y + dy) }
+    const dist = Math.hypot(next.x - shape.from.x, next.y - shape.from.y)
+    return dist >= MIN_SHAPE_SPAN ? { ...shape, to: next } : shape
   }
   return moveShape(shape, dx, dy)
 }
@@ -190,45 +237,55 @@ export function ImageAnnotator({
   const [size, setSize] = useState(FALLBACK_SIZE)
   /** Keyboard reticle and active shape index for pointer-free placement & editing (U15). */
   const [cursor, setCursor] = useState<Point>({ x: 0.5, y: 0.5 })
-  const [surfaceFocused, setSurfaceFocused] = useState(false)
+  const [keyboardMode, setKeyboardMode] = useState(false)
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null)
   const full = shapes.length >= MAX_SHAPES
 
   const placeAtCursor = () => {
     if (full || saving) return
-    setShapes((current) => {
-      if (current.length >= MAX_SHAPES) return current
-      let created: Shape
-      if (tool === "marker") {
-        created = { kind: "marker", color, at: cursor, n: nextMarker(current), note: "" }
-      } else if (tool === "box") {
-        created = {
-          kind: "box",
-          color,
-          from: { x: clamp01(cursor.x - 0.1), y: clamp01(cursor.y - 0.1) },
-          to: { x: clamp01(cursor.x + 0.1), y: clamp01(cursor.y + 0.1) },
-        }
-      } else if (tool === "arrow") {
-        created = {
-          kind: "arrow",
-          color,
-          from: { x: clamp01(cursor.x - 0.08), y: clamp01(cursor.y + 0.06) },
-          to: { x: clamp01(cursor.x + 0.08), y: clamp01(cursor.y - 0.06) },
-        }
-      } else {
-        created = {
-          kind: "pen",
-          color,
-          points: [
-            { x: clamp01(cursor.x - 0.08), y: cursor.y },
-            { x: cursor.x, y: clamp01(cursor.y - 0.04) },
-            { x: clamp01(cursor.x + 0.08), y: cursor.y },
-          ],
-        }
+    let created: Shape
+    if (tool === "marker") {
+      created = { kind: "marker", color, at: cursor, n: nextMarker(shapes), note: "" }
+    } else if (tool === "box") {
+      created = {
+        kind: "box",
+        color,
+        from: { x: clamp01(cursor.x - 0.1), y: clamp01(cursor.y - 0.1) },
+        to: { x: clamp01(cursor.x + 0.1), y: clamp01(cursor.y + 0.1) },
       }
-      const next = [...current, created]
-      setSelectedIndex(next.length - 1)
-      return next
+    } else if (tool === "arrow") {
+      created = {
+        kind: "arrow",
+        color,
+        from: { x: clamp01(cursor.x - 0.08), y: clamp01(cursor.y + 0.06) },
+        to: { x: clamp01(cursor.x + 0.08), y: clamp01(cursor.y - 0.06) },
+      }
+    } else {
+      created = {
+        kind: "pen",
+        color,
+        points: [
+          { x: clamp01(cursor.x - 0.08), y: cursor.y },
+          { x: cursor.x, y: clamp01(cursor.y - 0.04) },
+          { x: clamp01(cursor.x + 0.08), y: cursor.y },
+        ],
+      }
+    }
+    const nextIndex = shapes.length
+    setKeyboardMode(true)
+    setShapes((current) => (current.length >= MAX_SHAPES ? current : [...current, created]))
+    setSelectedIndex(nextIndex)
+  }
+
+  const cycleSelection = (step = 1) => {
+    if (shapes.length === 0) {
+      setSelectedIndex(null)
+      return
+    }
+    setKeyboardMode(true)
+    setSelectedIndex((prev) => {
+      if (prev === null) return step > 0 ? 0 : shapes.length - 1
+      return (prev + step + shapes.length) % shapes.length
     })
   }
 
@@ -236,7 +293,13 @@ export function ImageAnnotator({
     if (saving) return
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault()
-      placeAtCursor()
+      if (selectedIndex !== null) setSelectedIndex(null)
+      else placeAtCursor()
+      return
+    }
+    if (event.key === "[" || event.key === "]") {
+      event.preventDefault()
+      cycleSelection(event.key === "]" ? 1 : -1)
       return
     }
     if (event.key === "Escape") {
@@ -254,12 +317,11 @@ export function ImageAnnotator({
       event.preventDefault()
       const removeAt =
         selectedIndex !== null && selectedIndex < shapes.length ? selectedIndex : shapes.length - 1
+      const nextLen = shapes.length - 1
       setShapes((current) => renumber(current.filter((_, idx) => idx !== removeAt)))
-      setSelectedIndex((prev) => {
-        const nextLen = shapes.length - 1
-        if (nextLen <= 0) return null
-        return prev === null ? null : Math.min(prev, nextLen - 1)
-      })
+      setSelectedIndex(
+        nextLen <= 0 ? null : selectedIndex === null ? null : Math.min(selectedIndex, nextLen - 1)
+      )
       return
     }
     const step = event.altKey ? 0.01 : 0.05
@@ -275,6 +337,7 @@ export function ImageAnnotator({
               : null
     if (!delta) return
     event.preventDefault()
+    setKeyboardMode(true)
     const [dx, dy] = delta
     if (selectedIndex !== null && selectedIndex < shapes.length) {
       const targetIndex = selectedIndex
@@ -384,6 +447,18 @@ export function ImageAnnotator({
         >
           {api.message("annotatePlace")}
         </Button>
+        {shapes.length > 0 ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-6 px-2 text-[11px]"
+            disabled={saving}
+            onClick={() => cycleSelection(1)}
+            data-testid="annotate-select-next"
+          >
+            {api.message("annotateSelectMark")}
+          </Button>
+        ) : null}
         <Button
           size="sm"
           variant="ghost"
@@ -418,10 +493,10 @@ export function ImageAnnotator({
         tabIndex={0}
         aria-label={api.message("annotateSurface")}
         className="relative cursor-crosshair touch-none select-none overflow-hidden rounded-control border border-border focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-        onFocus={() => setSurfaceFocused(true)}
-        onBlur={() => setSurfaceFocused(false)}
+        onFocus={() => setKeyboardMode(true)}
         onKeyDown={onSurfaceKeyDown}
         onPointerDown={(event) => {
+          setKeyboardMode(false)
           setSelectedIndex(null)
           onDown(event)
         }}
@@ -451,7 +526,26 @@ export function ImageAnnotator({
             <ShapeView key={index} shape={shape} size={size} index={index} />
           ))}
           {draft ? <ShapeView shape={draft} size={size} /> : null}
-          {surfaceFocused && selectedIndex === null ? (
+          {selectedIndex !== null && shapes[selectedIndex]
+            ? (() => {
+                const b = shapeBounds(shapes[selectedIndex]!)
+                const pad = Math.max(6, strokeWidth(size) * 2)
+                return (
+                  <rect
+                    x={Math.max(0, b.minX * size.width - pad)}
+                    y={Math.max(0, b.minY * size.height - pad)}
+                    width={Math.max(pad * 2, (b.maxX - b.minX) * size.width + pad * 2)}
+                    height={Math.max(pad * 2, (b.maxY - b.minY) * size.height + pad * 2)}
+                    fill="none"
+                    stroke="#2563eb"
+                    strokeWidth={Math.max(2, strokeWidth(size) * 0.75)}
+                    strokeDasharray="6 4"
+                    data-testid="annotate-selected"
+                  />
+                )
+              })()
+            : null}
+          {keyboardMode && selectedIndex === null ? (
             <g data-testid="annotate-cursor">
               <circle
                 cx={cursor.x * size.width}
@@ -501,11 +595,12 @@ export function ImageAnnotator({
                 size="sm"
                 variant="ghost"
                 className="h-6 shrink-0 px-1.5 text-[10px]"
-                onClick={() =>
+                onClick={() => {
                   setShapes((current) =>
                     renumber(current.filter((shape) => !(isMarker(shape) && shape.n === marker.n)))
                   )
-                }
+                  setSelectedIndex(null)
+                }}
                 aria-label={api.message("annotateRemoveMarker", [String(marker.n)])}
                 data-testid={`annotate-remove-${marker.n}`}
               >

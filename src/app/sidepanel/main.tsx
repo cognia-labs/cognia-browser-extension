@@ -6,11 +6,13 @@ import { createChromeBrowserApi } from "@ext/src/lib/chrome-browser-api"
 import { applyDocumentLang } from "@ext/src/lib/locale"
 import "@ext/src/styles/tokens.css"
 
-// Set `<html lang>` to match the message dictionary Chrome selected for this
-// UI so screen readers announce controls in the actual displayed language (U16).
+// Set `<html lang>` to match the message dictionary Chrome actually loaded for
+// this UI (`documentLang` from `_locales/<active>/messages.json`, U16).
 applyDocumentLang(
   document,
-  chrome.i18n?.getMessage("@@ui_locale") || chrome.i18n?.getUILanguage?.()
+  chrome.i18n?.getMessage("documentLang") ||
+    chrome.i18n?.getMessage("@@ui_locale") ||
+    chrome.i18n?.getUILanguage?.()
 )
 
 /**

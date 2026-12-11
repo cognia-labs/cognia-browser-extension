@@ -205,6 +205,22 @@ test("D04: refuses to delete starter placeholder if tag moved, asset is non-empt
   assert.ok(published.requests.every((r) => r.method !== "DELETE"))
 })
 
+test("D04: refuses to delete starter placeholder if fresh re-fetch shows draft was published or asset finalized", async () => {
+  const { api, requests, release } = fixture({
+    draft: true,
+    asset: { id: 80, name: "test-0.1.1-chrome.zip", state: "starter", size: 0 },
+  })
+  const racingApi = async (path, options = {}) => {
+    if (path.endsWith("/releases/1") && !options.method) {
+      // Between initial list and re-fetch, the draft was published!
+      return { ...release, draft: false }
+    }
+    return api(path, options)
+  }
+  await assert.rejects(publish(racingApi), /no longer a recoverable draft starter/)
+  assert.ok(requests.every((r) => r.method !== "DELETE"))
+})
+
 test("D04: githubApi handles HTTP 204 No Content on asset deletion without JSON parse error", async () => {
   const originalFetch = globalThis.fetch
   globalThis.fetch = async () => new Response(null, { status: 204 })

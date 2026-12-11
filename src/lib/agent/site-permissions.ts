@@ -284,6 +284,9 @@ export class SitePermissions {
     const run = this.questionQueue.then(async () => {
       if (this.retired.has(questionId)) return
       const current = await this.questions()
+      // Re-check after awaiting storage in case the last waiter timed out
+      // while `questions()` was pending (F08).
+      if (this.retired.has(questionId)) return
       const question = current.find((entry) => entry.id === questionId)
       if (!question) return
       // Write the grant before removing the question: waiters react to the

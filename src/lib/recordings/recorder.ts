@@ -120,7 +120,7 @@ function initialNavigationKind(win: Window & typeof globalThis): NavigationKind 
   const entry = win.performance?.getEntriesByType?.("navigation")?.[0] as
     { type?: string } | undefined
   if (entry?.type === "reload") return "reload"
-  if (entry?.type === "back_forward") return "manual"
+  if (entry?.type === "back_forward") return "back_forward"
   return win.document.referrer ? "triggered" : "manual"
 }
 function isField(element: Element): boolean {
@@ -507,11 +507,14 @@ export function installTestRecorder(deps: RecorderDeps): TestRecorderHandle {
 export function stopTestRecorder(expectedRecordingId?: string | null): RecordedStep[] {
   const holder = globalThis as unknown as Record<
     string,
-    { stop(): RecordedStep[]; recordingId?: string } | undefined
+    { stop(): RecordedStep[]; recordingId?: string; held?: boolean } | undefined
   >
   const current = holder.__cogniaTestRecorder
   if (!current) return []
-  if (expectedRecordingId && current.recordingId && current.recordingId !== expectedRecordingId) {
+  // When targeting a specific recording (e.g. stale `tabLoaded` cleanup — F05),
+  // never stop a different recording OR an unconfirmed `document_start` held
+  // recorder whose `recordingId` has not yet been bound.
+  if (expectedRecordingId && current.recordingId !== expectedRecordingId) {
     return []
   }
   return current.stop()

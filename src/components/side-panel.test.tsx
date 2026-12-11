@@ -4808,5 +4808,228 @@ describe("SidePanel — ADR-0228", () => {
         "Old partial snippet"
       )
     })
+
+    it("U03 (review): in-session retry after lost redrive response reuses the SAME redrive key without unmounting", async () => {
+      const state = harness({
+        store: new Map([[STORAGE_KEYS.pairing, PAIRING]]) as never,
+        submitStatus: "host_unavailable",
+      })
+      renderPanel(state)
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Go" } })
+      fireEvent.click(screen.getByTestId("submit"))
+      await screen.findByTestId("submit-stalled")
+      const subId = (state.submitAttempts[0] as { submissionId: string }).submissionId
+
+      // Redrive in the SAME session; response is lost (network error).
+      state.submitStatus = "queued"
+      state.submitError = new Error("redrive response lost")
+      fireEvent.click(screen.getByTestId("submit-retry"))
+      await waitFor(() => expect(state.submitAttempts).toHaveLength(2))
+      const redriveKey = state.submitOptions[1]?.idempotencyKey
+      expect(redriveKey).toMatch(/^[0-9a-f-]{36}$/)
+      expect(redriveKey).not.toBe(subId)
+
+      // Retry again WITHOUT closing the panel: MUST reuse `redriveKey`, not mint a third key!
+      state.submitError = undefined
+      fireEvent.click(screen.getByTestId("submit"))
+      await waitFor(() => expect(state.submitAttempts).toHaveLength(3))
+      expect((state.submitAttempts[2] as { submissionId: string }).submissionId).toBe(subId)
+      expect(state.submitOptions[2]?.idempotencyKey).toBe(redriveKey)
+    })
+
+    it("U04 (review): fresh capture + immediate typing + 0ms unmount preserves BOTH capture and latest edit", async () => {
+      const state = paired()
+      const first = renderPanel(state, FEATURED)
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      // No sleep! Type immediately and unmount right away.
+      fireEvent.change(screen.getByTestId("instruction"), {
+        target: { value: "Immediate after capture" },
+      })
+      await waitFor(() =>
+        expect(state.sessionStore.get(SESSION_KEYS.draftEdits)).toMatchObject({
+          instruction: "Immediate after capture",
+        })
+      )
+      first.unmount()
+
+      renderPanel(state, FEATURED)
+      expect(await screen.findByTestId("capture-preview")).toBeInTheDocument()
+      expect(screen.getByTestId("instruction")).toHaveValue("Immediate after capture")
+    })
+
+    it("U02/U11 (review): reconnecting after local-mode late accepted receipt reconciles without minting a duplicate submissionId", async () => {
+      let resolveSubmit!: (value: unknown) => void
+      const state = harness({
+        store: new Map([[STORAGE_KEYS.pairing, PAIRING]]) as never,
+      })
+      const base = clientFactory(state, CAPABILITY)
+      render(
+        <SidePanel
+          api={state.api}
+          now={() => 1_000}
+          makeClient={() =>
+            ({
+              ...base(),
+              submit: async (request: unknown) => {
+                state.submitAttempts.push(request)
+                return new Promise<unknown>((resolve) => {
+                  resolveSubmit = resolve
+                })
+              },
+            }) as never
+          }
+        />
+      )
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Once only" } })
+      fireEvent.click(screen.getByTestId("submit"))
+      await waitFor(() => expect(state.submitAttempts).toHaveLength(1))
+
+      // Switch to local mode while submit is in flight; late accepted receipt lands.
+      fireEvent.click(screen.getByTestId("settings-toggle"))
+      fireEvent.click(await screen.findByRole("button", { name: "useLocalMode" }))
+      await screen.findByTestId("panel-local")
+      resolveSubmit({
+        submissionId: (state.submitAttempts[0] as { submissionId: string }).submissionId,
+        sessionId: "session-1",
+        acceptedAt: 1,
+        status: "queued",
+        deepLink: "cognia://session/session-1",
+      })
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      })
+
+      // Reconnect to Host: draft is still shown, pending `accepted` was NOT
+      // prematurely deleted, and clicking Send reconciles with ZERO duplicate submit!
+      fireEvent.click(screen.getByRole("button", { name: "connectHost" }))
+      await screen.findByTestId("panel-paired")
+      fireEvent.click(screen.getByTestId("submit"))
+      await waitFor(() => expect(screen.queryByTestId("capture-preview")).toBeNull())
+      expect(state.submitAttempts).toHaveLength(1)
+    })
+
+    it("U10 (review): stale Tab A toolbar click never cancels active text editing on Tab B", async () => {
+      const tabA = { id: 1, url: "https://a.test/page", title: "Page A", windowId: 1 }
+      const tabB = { id: 2, url: "https://b.test/page", title: "Page B", windowId: 1 }
+      let active = tabA
+      const state = paired()
+      state.api.activeTab = async () => active
+      state.api.tabById = async (id) => (id === 1 ? tabA : id === 2 ? tabB : null)
+      state.api.capturePage = async (id) => ({
+        ...RICH_CAPTURE,
+        title: id === 1 ? "Page A" : "Page B",
+        url: id === 1 ? tabA.url : tabB.url,
+        documentId: `doc-${id}`,
+      })
+      renderPanel(state, FEATURED)
+      fireEvent.click(await screen.findByTestId("toolbar-toggle"))
+      await waitFor(() => expect(state.toolbarStates.length).toBeGreaterThan(0))
+
+      // Switch to Tab B, capture Tab B, and start text editing on Tab B.
+      active = tabB
+      fireEvent.click(screen.getByTestId("capture-now"))
+      await waitFor(() =>
+        expect(screen.getByTestId("capture-url")).toHaveTextContent("https://b.test/page")
+      )
+      fireEvent.click(screen.getByTestId("text-edit-start"))
+      await screen.findByTestId("text-editing")
+
+      // Click Text on Tab A's stale toolbar: MUST NOT stop Tab B's text editing!
+      act(() => state.pressToolbar?.("text", 1))
+      expect(await screen.findByTestId("submit-error")).toHaveTextContent("toolbarTargetStale")
+      expect(screen.getByTestId("text-editing")).toBeInTheDocument()
+      expect(state.inspectCalls).not.toContain("stop-text:2:true")
+    })
+
+    it("U05 (review): right-click Inspect on Tab A succeeds even when Tab B was previously captured", async () => {
+      const state = paired()
+      renderPanel(state, FEATURED)
+      await captureAndAsk()
+      expect(screen.getByTestId("capture-url")).toHaveTextContent("https://example.com/a")
+
+      // Now right-click Inspect on Tab 4 while Tab 1 is currently captured.
+      await state.api.writeSession(CAPTURE_HANDOFFS_KEY, [
+        { requestId: "r-inspect-4", windowId: 1, tabId: 4, mode: "inspect", requestedAt: 1_000 },
+      ])
+      expect(await screen.findByTestId("pick-0")).toBeInTheDocument()
+      expect(state.inspectCalls).toContain("pick:4")
+      expect(screen.queryByTestId("submit-error")).toBeNull()
+    })
+
+    it("U12 (review): late error after terminal answer never blanks the terminal answer", async () => {
+      let rejectStale!: (err: Error) => void
+      let resolveTerminal!: (v: unknown) => void
+      let call = 0
+      const state = paired({
+        recent: [
+          {
+            submissionId: "sub-err",
+            title: "Task",
+            sourceHost: "a.test",
+            captureMode: "selection",
+            status: "running",
+            submittedAt: 1,
+            updatedAt: 10,
+            deepLink: "cognia://session/err",
+          },
+        ],
+      })
+      const base = clientFactory(state, FEATURED)
+      render(
+        <SidePanel
+          api={state.api}
+          now={() => 1_000}
+          makeClient={() =>
+            ({
+              ...base(),
+              result: async () => {
+                call += 1
+                if (call === 1) {
+                  return new Promise((_, reject) => {
+                    rejectStale = reject
+                  })
+                }
+                return new Promise((resolve) => {
+                  resolveTerminal = resolve
+                })
+              },
+            }) as never
+          }
+        />
+      )
+      fireEvent.click(await screen.findByTestId("recent-answer-toggle-sub-err"))
+      await waitFor(() => expect(call).toBe(1))
+      state.recent = [{ ...state.recent[0]!, status: "completed", updatedAt: 20 }]
+      await act(async () => {
+        await state.api.writeSession(SESSION_KEYS.statusHint, 2_000)
+      })
+      await waitFor(() => expect(call).toBe(2))
+      await act(async () => {
+        resolveTerminal({
+          submissionId: "sub-err",
+          sessionId: "session-1",
+          status: "completed",
+          updatedAt: 20,
+          answeredAt: 20,
+          deepLink: "cognia://session/err",
+          text: "Terminal stays visible",
+        })
+      })
+      expect(await screen.findByTestId("recent-answer-sub-err")).toHaveTextContent(
+        "Terminal stays visible"
+      )
+      await act(async () => {
+        rejectStale(new Error("stale timeout"))
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      })
+      expect(screen.getByTestId("recent-answer-sub-err")).toHaveTextContent(
+        "Terminal stays visible"
+      )
+    })
   })
 })

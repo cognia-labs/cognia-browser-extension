@@ -288,10 +288,9 @@ export function claimCaptureHandoff(
   now: number
 ): { claimed: CaptureRequest | null; remaining: CaptureRequest[] } {
   const fresh = existing.filter((entry) => isFreshCaptureRequest(entry, now))
-  const index =
-    windowId !== undefined
-      ? fresh.findIndex((entry) => entry.windowId === windowId || entry.windowId === undefined)
-      : fresh.findIndex((entry) => entry.windowId === undefined)
+  // Always prefer an exact window match over an unscoped fallback (U09).
+  let index = windowId !== undefined ? fresh.findIndex((entry) => entry.windowId === windowId) : -1
+  if (index < 0) index = fresh.findIndex((entry) => entry.windowId === undefined)
   if (index < 0) return { claimed: null, remaining: fresh }
   const claimed = fresh[index]!
   const remaining = [...fresh.slice(0, index), ...fresh.slice(index + 1)]

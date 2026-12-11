@@ -36,7 +36,7 @@ export type AssertionKind = (typeof ASSERTION_KINDS)[number]
  * - `"triggered"`: new document load with a referrer from a prior page action.
  * - `"spa"`: same-document history/hash URL change.
  */
-export const NAVIGATION_KINDS = ["reload", "manual", "triggered", "spa"] as const
+export const NAVIGATION_KINDS = ["reload", "manual", "back_forward", "triggered", "spa"] as const
 export type NavigationKind = (typeof NAVIGATION_KINDS)[number]
 
 export interface RecordedStep {
@@ -296,13 +296,19 @@ const CAUSES: readonly StepAction[] = ["click", "double_click", "press_key", "se
  * do itself.
  */
 function causedBy(steps: readonly RecordedStep[], step: RecordedStep): boolean {
-  const last = [...steps].reverse().find((entry) => entry.action !== "assert")
+  // Reloads and browser back/forward are explicit browser navigations, never
+  // caused by an earlier page action (F06).
+  if (step.navigation === "reload" || step.navigation === "back_forward") return false
+  // Skip non-URL assertions (e.g. visible/text checks), but STOP at a prior
+  // URL assertion so an already-consumed click cannot absorb a second navigation.
+  const last = [...steps]
+    .reverse()
+    .find((entry) => entry.action !== "assert" || entry.assertion?.kind === "url")
   if (!last || !CAUSES.includes(last.action) || step.at - last.at > CAUSED_NAVIGATION_MS) {
     return false
   }
-  // A fresh document load without a referrer (typed URL, bookmark, back/forward)
-  // is manual unless the preceding action was explicitly navigable (e.g. an
-  // `<a href rel="noreferrer">` link or form submit control — F06).
+  // A fresh document load without a referrer (typed URL, bookmark) is manual
+  // unless the preceding action was explicitly navigable (e.g. `<a rel="noreferrer">`).
   if (step.navigation === "manual") {
     return last.action === "click" && last.navigable === true
   }
@@ -406,18 +412,26 @@ export function toPlaywright(recording: Recording): string {
     if (step.secret) secrets.set(index, secretName(step, index))
   })
   let opened = false
+  let lastUrl: string | undefined
   for (const [index, step] of recording.steps.entries()) {
     const at = locatorCode(step)
     const before = lines.length
     switch (step.action) {
-      case "navigate":
+      case "navigate": {
+        const targetUrl = step.url ?? recording.url
         if (step.navigation === "reload" && opened) {
           lines.push("  await page.reload()")
+          if (targetUrl && lastUrl && targetUrl !== lastUrl) {
+            lines.push(`  await expect(page).toHaveURL(${literal(targetUrl)})`)
+          }
+          if (targetUrl) lastUrl = targetUrl
         } else {
-          lines.push(`  await page.goto(${literal(step.url ?? recording.url)})`)
+          lines.push(`  await page.goto(${literal(targetUrl)})`)
           opened = true
+          if (targetUrl) lastUrl = targetUrl
         }
         break
+      }
       case "click":
         if (step.value === "checked") lines.push(`  await ${at}.check()`)
         else if (step.value === "unchecked") lines.push(`  await ${at}.uncheck()`)
@@ -456,6 +470,7 @@ export function toPlaywright(recording: Recording): string {
         switch (step.assertion?.kind) {
           case "url":
             lines.push(`  await expect(page).toHaveURL(${literal(String(expected ?? ""))})`)
+            if (typeof expected === "string" && expected) lastUrl = expected
             break
           case "text":
             lines.push(`  await expect(${at}).toContainText(${literal(String(expected ?? ""))})`)

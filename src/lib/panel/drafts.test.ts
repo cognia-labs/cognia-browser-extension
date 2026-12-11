@@ -261,5 +261,20 @@ describe("helpers", () => {
     // Older edits must NOT overwrite a newer bulk draft.
     const olderEdits = parseDraftEdits({ ...newerEdits!, rev: 1, instruction: "stale" }, 1_200)
     expect(mergeDraftWithEdits(bulk, olderEdits)?.instruction).toBe("old draft")
+
+    // Edits bound to a DIFFERENT captured page must NOT graft onto bulk's older page.
+    const otherPageEdits = parseDraftEdits(
+      {
+        ...newerEdits!,
+        rev: 4,
+        captureKey: "2:https://other.test/b:2000",
+        captureTitle: "Other page title",
+        captureText: { mode: "selection", text: "other text" },
+      },
+      1_200
+    )
+    const guarded = mergeDraftWithEdits(bulk, otherPageEdits)
+    expect(guarded?.captured?.title).toBe(PAGE.title)
+    expect(guarded?.captured?.selection?.text).toBe(PAGE.selection?.text)
   })
 })

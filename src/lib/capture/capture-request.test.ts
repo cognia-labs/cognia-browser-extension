@@ -248,6 +248,12 @@ describe("window-scoped capture handoffs (U09, U14)", () => {
     const second = claimCaptureHandoff(dup.remaining, 2, 100_010)
     expect(second.claimed?.requestId).toBe("r2")
     expect(second.remaining).toEqual([])
+
+    // Exact windowId match wins even when an earlier unscoped entry is present.
+    const unscoped = { requestId: "u0", tabId: 30, mode: "page" as const, requestedAt: 100_000 }
+    const exactWin = claimCaptureHandoff([unscoped, w1], 1, 100_010)
+    expect(exactWin.claimed?.requestId).toBe("r1")
+    expect(exactWin.remaining.map((r) => r.requestId)).toEqual(["u0"])
   })
 
   it("validates capture claim messages", () => {

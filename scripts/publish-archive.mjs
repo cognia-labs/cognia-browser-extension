@@ -66,6 +66,7 @@ export async function publishArchive({ api, repository, tag, version, commit, ar
             "Release asset is no longer a recoverable draft starter; preserve it and publish a new version"
           )
         }
+        await assertTag()
         await api(`/repos/${repository}/releases/assets/${asset.id}`, { method: "DELETE" })
         release = fresh
       } else {

@@ -169,4 +169,21 @@ describe("ImageAnnotator", () => {
       to: { x: expect.closeTo(0.7, 5), y: expect.closeTo(0.65, 5) },
     })
   })
+
+  it("slides shapes along canvas edges without squashing and supports cycling selection by keyboard (U15)", () => {
+    const initial: Shape[] = [
+      { kind: "box", color: "#ef4444", from: { x: 0.75, y: 0.2 }, to: { x: 0.95, y: 0.4 } },
+    ]
+    const { surface, onConfirm } = setup(initial)
+    fireEvent.click(screen.getByTestId("annotate-select-next"))
+    expect(screen.getByTestId("annotate-selected")).toBeInTheDocument()
+    // Push right past the 1.0 boundary multiple times: width (0.20) MUST stay preserved!
+    for (let i = 0; i < 4; i++) fireEvent.keyDown(surface, { key: "ArrowRight" })
+    fireEvent.click(screen.getByTestId("annotate-confirm"))
+    const [shapes] = onConfirm.mock.calls[0] as [Shape[]]
+    const box = shapes[0] as Extract<Shape, { kind: "box" }>
+    expect(box.to.x - box.from.x).toBeCloseTo(0.2, 5)
+    expect(box.to.x).toBeCloseTo(1, 5)
+    expect(box.from.x).toBeCloseTo(0.8, 5)
+  })
 })

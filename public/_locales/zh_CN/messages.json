@@ -1447,6 +1447,12 @@
   "annotatePlace": {
     "message": "放置标注"
   },
+  "annotateSelectMark": {
+    "message": "切换标注"
+  },
+  "documentLang": {
+    "message": "zh-CN"
+  },
   "annotateToolBox": {
     "message": "方框"
   },

@@ -61,6 +61,8 @@ export interface PanelDraft {
 export interface DraftEdits {
   v: 1
   rev: number
+  /** Page identity key binding `captureTitle`/`captureText` to the exact captured document. */
+  captureKey?: string
   instruction: string
   scope: CaptureScope
   workspaceId: string | null
@@ -71,6 +73,13 @@ export interface DraftEdits {
   captureTitle?: string
   captureText?: { mode: "selection" | "readable-page" | "article"; text: string }
   savedAt: number
+}
+
+/** Stable identity key for a captured page so lightweight preview edits never graft across pages (U04). */
+export function captureKeyOf(
+  page: Pick<CapturedPage, "tabId" | "rawUrl" | "documentId" | "capturedAt">
+): string {
+  return `${page.tabId}:${page.rawUrl}:${page.documentId ?? page.capturedAt}`
 }
 
 /** A draft older than this is a different afternoon's work; it is not restored. */
@@ -296,6 +305,9 @@ export function parseDraftEdits(value: unknown, now: number): DraftEdits | null 
   return {
     v: 1,
     rev: Math.floor(value.rev),
+    ...(typeof value.captureKey === "string" && value.captureKey
+      ? { captureKey: value.captureKey }
+      : {}),
     instruction: typeof value.instruction === "string" ? value.instruction : "",
     scope,
     workspaceId: typeof value.workspaceId === "string" ? value.workspaceId : null,
@@ -344,7 +356,9 @@ export function mergeDraftWithEdits(
   const draftRev = draft.rev ?? 0
   if (edits.rev < draftRev) return draft
   let captured = draft.captured
-  if (captured) {
+  const sameCapture =
+    captured !== null && (!edits.captureKey || edits.captureKey === captureKeyOf(captured))
+  if (captured && sameCapture) {
     if (edits.captureTitle !== undefined && edits.captureTitle !== captured.title) {
       captured = { ...captured, title: edits.captureTitle }
     }

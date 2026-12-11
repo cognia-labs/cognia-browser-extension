@@ -398,7 +398,35 @@ describe("createRecordings", () => {
     // Cleanup targets ONLY stale rec-2, leaving rec-3 active.
     expect(calls.at(-1)).toBe("remove:rec-2")
     expect(await recordings.isRecording(5)).toBe(true)
-    expect(await recordings.askFor(5)).toMatchObject({ recordingId: "rec-3" })
+    const info = await recordings.askFor(5)
+    expect(info).toMatchObject({ recordingId: "rec-3" })
+    // Delayed step from an older document generation is dropped while current generation is accepted.
+    expect(
+      await recordings.step(5, click(20), {
+        recordingId: "rec-3",
+        generation: (info?.generation ?? 1) - 1,
+      })
+    ).toBe(false)
+    expect(
+      await recordings.step(5, click(21), {
+        recordingId: "rec-3",
+        generation: info?.generation,
+      })
+    ).toBe(true)
+  })
+
+  it("keeps accepting document_start steps after a same-recording tabLoaded reinjection (F05)", async () => {
+    const h = harness({ 5: SHOP })
+    await h.recordings.start(5, { byAgent: false })
+    const ask = await h.recordings.askFor(5)
+    expect(ask).not.toBeNull()
+    await h.recordings.tabLoaded(5)
+    expect(
+      await h.recordings.step(5, click(30), {
+        recordingId: ask!.recordingId,
+        generation: ask!.generation,
+      })
+    ).toBe(true)
   })
 
   it("registers the recorder for the recording tabs' sites, and answers it there", async () => {

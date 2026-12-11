@@ -1447,6 +1447,12 @@
   "annotatePlace": {
     "message": "Place mark"
   },
+  "annotateSelectMark": {
+    "message": "Next mark"
+  },
+  "documentLang": {
+    "message": "en"
+  },
   "annotateToolBox": {
     "message": "Box"
   },

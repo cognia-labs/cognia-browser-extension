@@ -125,6 +125,13 @@ export function createAgentRuntime(deps: AgentRuntimeDeps) {
   const pausing = new Set<string>()
   const controls = new Map<string, Promise<unknown>>()
   const pauseRequests = new Map<string, number>()
+  /** Monotonic per-session attempt id so overlapping Stop / retryHostStop cannot regress `hostStop` (F03). */
+  const stopAttempts = new Map<string, number>()
+  const bumpStopAttempt = (sessionId: string) => {
+    const next = (stopAttempts.get(sessionId) ?? 0) + 1
+    stopAttempts.set(sessionId, next)
+    return next
+  }
   function cancelSession(sessionId: string, code: string) {
     for (const [controller, session] of pending) {
       if (session === sessionId)
@@ -169,13 +176,16 @@ export function createAgentRuntime(deps: AgentRuntimeDeps) {
    */
   async function stopHostTask(
     sessionId: string,
-    expectedPauseVersion: number
+    expectedPauseVersion: number,
+    expectedAttempt: number
   ): Promise<HostCancelOutcome | null> {
     const outcome = await deps
       .cancelConversation(sessionId)
       .catch((): HostCancelOutcome => "failed")
     if (outcome === null) return null
+    if (stopAttempts.get(sessionId) !== expectedAttempt) return null
     const change = await sessions.update((all) => {
+      if (stopAttempts.get(sessionId) !== expectedAttempt) return { sessions: all, result: null }
       const current = all[sessionId]
       if (!current || !current.takeover || (current.pauseVersion ?? 0) !== expectedPauseVersion) {
         return { sessions: all, result: null }
@@ -235,7 +245,8 @@ export function createAgentRuntime(deps: AgentRuntimeDeps) {
     async retryHostStop(sessionId: string): Promise<HostCancelOutcome | null> {
       const current = await sessions.get(sessionId)
       if (!current?.takeover) return null
-      return stopHostTask(sessionId, current.pauseVersion ?? 0)
+      const attempt = bumpStopAttempt(sessionId)
+      return stopHostTask(sessionId, current.pauseVersion ?? 0, attempt)
     },
 
     async execute(
@@ -299,7 +310,6 @@ export function createAgentRuntime(deps: AgentRuntimeDeps) {
     ): Promise<boolean> {
       const fromPanel = options?.fromPanel === true
       let registeredPause = false
-      let persistedPause = false
       const verified = owns(message.session, senderTabId, fromPanel).then((current) => {
         if (current && message.action !== "resume") {
           registeredPause = true
@@ -337,15 +347,15 @@ export function createAgentRuntime(deps: AgentRuntimeDeps) {
                 return { sessions: { ...all, [current.id]: updated }, result: updated }
               })
               if (!next) return false
-              persistedPause = true
+              const attempt = bumpStopAttempt(current.id)
               // Keep Resume available; delayed Host frames cannot restart a stopped turn.
               await paintBars(next, true)
               await permissions.dropQuestions(current.id)
               await dropRules(next)
               // Ask Cognia to cancel asynchronously without blocking local
               // pause completion or a subsequent Resume; late receipts check
-              // `pauseVersion` so they never overwrite a resumed control state.
-              void stopHostTask(current.id, next.pauseVersion ?? 0)
+              // `pauseVersion` and `attempt` so they never overwrite newer state.
+              void stopHostTask(current.id, next.pauseVersion ?? 0, attempt)
               return true
             }
             case "takeover": {
@@ -362,7 +372,7 @@ export function createAgentRuntime(deps: AgentRuntimeDeps) {
                 return { sessions: { ...all, [current.id]: updated }, result: updated }
               })
               if (!next) return false
-              persistedPause = true
+              bumpStopAttempt(current.id)
               // Nothing will act until the person resumes, so nothing should be
               // waiting on their answer either; and the pages are theirs again,
               // without the requests the agent rigged.
@@ -388,6 +398,7 @@ export function createAgentRuntime(deps: AgentRuntimeDeps) {
                 return { sessions: { ...all, [current.id]: updated }, result: updated }
               })
               if (!next) return false
+              bumpStopAttempt(current.id)
               if (!pauseRequests.has(current.id)) pausing.delete(current.id)
               await paintBars(next, true)
               return true
@@ -400,7 +411,10 @@ export function createAgentRuntime(deps: AgentRuntimeDeps) {
           if (remaining > 0) pauseRequests.set(message.session, remaining)
           else {
             pauseRequests.delete(message.session)
-            if (persistedPause) pausing.delete(message.session)
+            // Always release the transient in-memory pause latch once this
+            // control settles: a succeeded pause is enforced by `session.takeover`,
+            // while a failed/aborted control must not deadlock future ops (F01).
+            pausing.delete(message.session)
           }
         })
       const tail = run.catch(() => undefined)

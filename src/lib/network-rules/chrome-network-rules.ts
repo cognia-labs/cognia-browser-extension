@@ -36,7 +36,7 @@ export function createChromeNetworkRulesBrowser(): NetworkRulesBrowser {
     },
     hasOrigin: (pattern) => chrome.permissions.contains({ origins: [pattern] }),
     async tabUrl(tabId) {
-      return (await chrome.tabs.get(tabId).catch(() => null))?.url ?? null
+      return (await chrome.tabs.get(tabId).catch(() => null))?.url || null
     },
     async setPageScripts(matches) {
       const wanted = [...new Set(matches)].sort()
@@ -51,20 +51,51 @@ export function createChromeNetworkRulesBrowser(): NetworkRulesBrowser {
         }
         return
       }
-      const sameMatches = (entry: chrome.scripting.RegisteredContentScript | undefined) => {
+      const sameScript = (
+        entry: chrome.scripting.RegisteredContentScript | undefined,
+        jsFile: string,
+        world: "MAIN" | "ISOLATED"
+      ) => {
         if (!entry?.matches) return false
         const current = [...new Set(entry.matches)].sort()
-        return current.length === wanted.length && current.every((m, idx) => m === wanted[idx])
+        return (
+          current.length === wanted.length &&
+          current.every((m, idx) => m === wanted[idx]) &&
+          entry.runAt === "document_start" &&
+          entry.world === world &&
+          entry.allFrames === false &&
+          entry.persistAcrossSessions === true &&
+          entry.js?.length === 1 &&
+          entry.js[0] === jsFile
+        )
       }
+      const gateJs = RULE_GATE_FILE.slice(1)
+      const loaderJs = RULE_LOADER_FILE.slice(1)
       const gate = registered.find((script) => script.id === GATE_ID)
       const loader = registered.find((script) => script.id === LOADER_ID)
-      // Avoid unregistering + re-registering when matches did not change, and
-      // update atomically when both scripts are already registered (F09).
+      // Avoid unregistering + re-registering when matches & options did not
+      // change, and update atomically when both scripts are already registered (F09).
       if (gate && loader) {
-        if (sameMatches(gate) && sameMatches(loader)) return
+        if (sameScript(gate, gateJs, "MAIN") && sameScript(loader, loaderJs, "ISOLATED")) return
         await chrome.scripting.updateContentScripts([
-          { id: GATE_ID, matches: wanted, js: [RULE_GATE_FILE.slice(1)] },
-          { id: LOADER_ID, matches: wanted, js: [RULE_LOADER_FILE.slice(1)] },
+          {
+            id: GATE_ID,
+            matches: wanted,
+            js: [gateJs],
+            runAt: "document_start",
+            world: "MAIN",
+            allFrames: false,
+            persistAcrossSessions: true,
+          },
+          {
+            id: LOADER_ID,
+            matches: wanted,
+            js: [loaderJs],
+            runAt: "document_start",
+            world: "ISOLATED",
+            allFrames: false,
+            persistAcrossSessions: true,
+          },
         ])
         return
       }
@@ -80,11 +111,24 @@ export function createChromeNetworkRulesBrowser(): NetworkRulesBrowser {
         persistAcrossSessions: true,
       }
       await chrome.scripting.registerContentScripts([
-        { ...common, id: GATE_ID, js: [RULE_GATE_FILE.slice(1)], world: "MAIN" },
-        { ...common, id: LOADER_ID, js: [RULE_LOADER_FILE.slice(1)], world: "ISOLATED" },
+        { ...common, id: GATE_ID, js: [gateJs], world: "MAIN" },
+        { ...common, id: LOADER_ID, js: [loaderJs], world: "ISOLATED" },
       ])
     },
     async runPageRules(tabId, rules: RequestMock[] | null) {
+      if (rules !== null) {
+        // Mark an explicit worker repaint BEFORE installing rules so a delayed
+        // document_start loader reply cannot reinstate stale rules (F02).
+        await chrome.scripting
+          .executeScript({
+            target: { tabId },
+            world: "MAIN",
+            func: () => {
+              ;(window as unknown as Record<string, unknown>).__cogniaRuleSlotExplicit = true
+            },
+          })
+          .catch(() => undefined)
+      }
       const [injected] = await chrome.scripting.executeScript({
         target: { tabId },
         world: "MAIN",

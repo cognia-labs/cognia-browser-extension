@@ -154,4 +154,26 @@ describe("ExtraPages", () => {
     await new Promise((resolve) => setTimeout(resolve, 10))
     expect(screen.queryByTestId("extra-pages-error")).toBeNull()
   })
+
+  it("offers Cancel while waiting for the tabs permission and ignores a late grant (U13)", async () => {
+    let resolveTabs!: (granted: boolean) => void
+    const api = {
+      message: (key: string) => key,
+      requestPermissions: async () =>
+        new Promise<boolean>((resolve) => {
+          resolveTabs = resolve
+        }),
+      listTabs: jest.fn(async () => [{ id: 2, url: "https://b.test/y", title: "B" }]),
+    } as unknown as BrowserApi
+    renderPages(api)
+    fireEvent.click(screen.getByTestId("extra-pages-add"))
+    const cancelBtn = await screen.findByTestId("extra-pages-cancel-opening")
+    expect(screen.getByTestId("extra-pages-add")).toBeDisabled()
+    fireEvent.click(cancelBtn)
+    resolveTabs(true)
+    await new Promise((resolve) => setTimeout(resolve, 15))
+    expect(api.listTabs).not.toHaveBeenCalled()
+    expect(screen.queryByTestId("extra-pages-picker")).toBeNull()
+    expect(screen.getByTestId("extra-pages-add")).toBeEnabled()
+  })
 })

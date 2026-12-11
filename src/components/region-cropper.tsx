@@ -17,8 +17,12 @@ type Drag = { x: number; y: number; width: number; height: number }
 /** Normalized percentage bounds (0..100) for keyboard/numeric editing (U15). */
 type PctRect = { left: number; top: number; width: number; height: number }
 
-const clampPct = (value: number, min: number, max: number) =>
-  Math.min(max, Math.max(min, Math.round(value)))
+const clampPct = (value: number, min: number, max: number) => {
+  if (!Number.isFinite(value)) return min
+  return Math.min(max, Math.max(min, Math.round(value)))
+}
+
+type FieldKey = keyof PctRect
 
 /**
  * Pick a region of a visible-area screenshot by dragging over it or using the
@@ -33,6 +37,8 @@ export function RegionCropper({ api, src, onCancel, onConfirm }: RegionCropperPr
   const imageRef = useRef<HTMLImageElement | null>(null)
   const [drag, setDrag] = useState<Drag | null>(null)
   const [pct, setPct] = useState<PctRect | null>(null)
+  /** Raw text draft while editing a numeric bound so Backspace never snaps mid-edit (U15). */
+  const [editingField, setEditingField] = useState<{ key: FieldKey; raw: string } | null>(null)
   const [dragging, setDragging] = useState(false)
 
   const dimensions = () => {
@@ -57,16 +63,24 @@ export function RegionCropper({ api, src, onCancel, onConfirm }: RegionCropperPr
   }
 
   const confirmWhole = () => {
-    const { natural } = dimensions()
-    onConfirm({ x: 0, y: 0, width: natural.width, height: natural.height })
+    const image = imageRef.current
+    if (!image || image.naturalWidth <= 0 || image.naturalHeight <= 0) return
+    onConfirm({ x: 0, y: 0, width: image.naturalWidth, height: image.naturalHeight })
   }
 
   const confirm = () => {
-    if (!imageRef.current) return
+    const image = imageRef.current
+    if (!image) return
     const { natural, shown } = dimensions()
     if (pct) {
-      const x = Math.round((pct.left / 100) * natural.width)
-      const y = Math.round((pct.top / 100) * natural.height)
+      const x = Math.min(
+        natural.width - 1,
+        Math.max(0, Math.round((pct.left / 100) * natural.width))
+      )
+      const y = Math.min(
+        natural.height - 1,
+        Math.max(0, Math.round((pct.top / 100) * natural.height))
+      )
       const width = Math.max(
         1,
         Math.min(natural.width - x, Math.round((pct.width / 100) * natural.width))
@@ -86,20 +100,25 @@ export function RegionCropper({ api, src, onCancel, onConfirm }: RegionCropperPr
     )
   }
 
+  const hasMeaningfulDrag = drag !== null && Math.abs(drag.width) >= 4 && Math.abs(drag.height) >= 4
+
   const currentPct = (): PctRect => {
     if (pct) return pct
-    if (drag && Math.abs(drag.width) >= 4 && Math.abs(drag.height) >= 4) {
+    if (hasMeaningfulDrag && drag) {
       const { shown } = dimensions()
-      const left = (Math.min(drag.x, drag.x + drag.width) / (shown.width || 1)) * 100
-      const top = (Math.min(drag.y, drag.y + drag.height) / (shown.height || 1)) * 100
-      const width = (Math.abs(drag.width) / (shown.width || 1)) * 100
-      const height = (Math.abs(drag.height) / (shown.height || 1)) * 100
-      return {
-        left: clampPct(left, 0, 99),
-        top: clampPct(top, 0, 99),
-        width: clampPct(width, 1, 100 - clampPct(left, 0, 99)),
-        height: clampPct(height, 1, 100 - clampPct(top, 0, 99)),
-      }
+      const left = clampPct(
+        (Math.min(drag.x, drag.x + drag.width) / (shown.width || 1)) * 100,
+        0,
+        99
+      )
+      const top = clampPct(
+        (Math.min(drag.y, drag.y + drag.height) / (shown.height || 1)) * 100,
+        0,
+        99
+      )
+      const width = clampPct((Math.abs(drag.width) / (shown.width || 1)) * 100, 1, 100 - left)
+      const height = clampPct((Math.abs(drag.height) / (shown.height || 1)) * 100, 1, 100 - top)
+      return { left, top, width, height }
     }
     return { left: 0, top: 0, width: 100, height: 100 }
   }
@@ -112,6 +131,24 @@ export function RegionCropper({ api, src, onCancel, onConfirm }: RegionCropperPr
     const height = clampPct(patch.height ?? base.height, 1, 100 - top)
     setDrag(null)
     setPct({ left, top, width, height })
+  }
+
+  const onFieldChange = (key: FieldKey, raw: string) => {
+    setEditingField({ key, raw })
+    const trimmed = raw.trim()
+    if (trimmed === "") return
+    const parsed = Number(trimmed)
+    if (!Number.isFinite(parsed)) return
+    updatePct({ [key]: parsed })
+  }
+
+  const onFieldBlur = (key: FieldKey) => {
+    if (!editingField || editingField.key !== key) return
+    const trimmed = editingField.raw.trim()
+    setEditingField(null)
+    if (trimmed === "") return
+    const parsed = Number(trimmed)
+    if (Number.isFinite(parsed)) updatePct({ [key]: parsed })
   }
 
   const onSurfaceKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -139,9 +176,11 @@ export function RegionCropper({ api, src, onCancel, onConfirm }: RegionCropperPr
     if (!delta) return
     event.preventDefault()
     const [dx, dy] = delta
-    // First keyboard arrow starts from a visible centered 50%×50% crop box so
-    // moving immediately produces a sub-region instead of being pinned at 100%.
-    const base = pct ?? (drag ? currentPct() : { left: 25, top: 25, width: 50, height: 50 })
+    // First keyboard arrow starts from a visible centered 50%×50% crop box even
+    // after a stray <4px pointer click so moving immediately adjusts a sub-region.
+    const base =
+      pct ?? (hasMeaningfulDrag ? currentPct() : { left: 25, top: 25, width: 50, height: 50 })
+    setEditingField(null)
     if (event.shiftKey) {
       updatePct({
         left: base.left,
@@ -165,6 +204,8 @@ export function RegionCropper({ api, src, onCancel, onConfirm }: RegionCropperPr
       }
     : null
   const fields = currentPct()
+  const fieldValue = (key: FieldKey) =>
+    editingField?.key === key ? editingField.raw : String(fields[key])
 
   return (
     <div className="space-y-2" data-testid="region-cropper">
@@ -239,8 +280,9 @@ export function RegionCropper({ api, src, onCancel, onConfirm }: RegionCropperPr
             type="number"
             min={0}
             max={99}
-            value={fields.left}
-            onChange={(event) => updatePct({ left: Number(event.target.value) })}
+            value={fieldValue("left")}
+            onChange={(event) => onFieldChange("left", event.target.value)}
+            onBlur={() => onFieldBlur("left")}
             className="h-6 px-1.5 text-[11px]"
             data-testid="region-x"
           />
@@ -254,8 +296,9 @@ export function RegionCropper({ api, src, onCancel, onConfirm }: RegionCropperPr
             type="number"
             min={0}
             max={99}
-            value={fields.top}
-            onChange={(event) => updatePct({ top: Number(event.target.value) })}
+            value={fieldValue("top")}
+            onChange={(event) => onFieldChange("top", event.target.value)}
+            onBlur={() => onFieldBlur("top")}
             className="h-6 px-1.5 text-[11px]"
             data-testid="region-y"
           />
@@ -269,8 +312,9 @@ export function RegionCropper({ api, src, onCancel, onConfirm }: RegionCropperPr
             type="number"
             min={1}
             max={100 - fields.left}
-            value={fields.width}
-            onChange={(event) => updatePct({ width: Number(event.target.value) })}
+            value={fieldValue("width")}
+            onChange={(event) => onFieldChange("width", event.target.value)}
+            onBlur={() => onFieldBlur("width")}
             className="h-6 px-1.5 text-[11px]"
             data-testid="region-w"
           />
@@ -284,8 +328,9 @@ export function RegionCropper({ api, src, onCancel, onConfirm }: RegionCropperPr
             type="number"
             min={1}
             max={100 - fields.top}
-            value={fields.height}
-            onChange={(event) => updatePct({ height: Number(event.target.value) })}
+            value={fieldValue("height")}
+            onChange={(event) => onFieldChange("height", event.target.value)}
+            onBlur={() => onFieldBlur("height")}
             className="h-6 px-1.5 text-[11px]"
             data-testid="region-h"
           />

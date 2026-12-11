@@ -48,6 +48,7 @@ export function ExtraPages({
   onRemove,
 }: ExtraPagesProps) {
   const [tabs, setTabs] = useState<TabRef[] | null>(null)
+  const [opening, setOpening] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [adding, setAdding] = useState<number | null>(null)
   /** Generation bumped on cancel, reopen or unmount so late adds never land (U13). */
@@ -70,6 +71,7 @@ export function ExtraPages({
     generationRef.current += 1
     abortRef.current?.abort()
     abortRef.current = null
+    setOpening(false)
     setAdding(null)
     setError(null)
     setTabs(null)
@@ -79,17 +81,24 @@ export function ExtraPages({
     const gen = ++generationRef.current
     abortRef.current?.abort()
     abortRef.current = null
+    setOpening(true)
     setAdding(null)
     setError(null)
-    const granted = await api.requestPermissions({ permissions: ["tabs"] }).catch(() => false)
-    if (generationRef.current !== gen) return
-    if (!granted) {
-      setError(api.message("pagesTabsDenied"))
-      return
+    try {
+      const granted = await api.requestPermissions({ permissions: ["tabs"] }).catch(() => false)
+      if (generationRef.current !== gen) return
+      if (!granted) {
+        setError(api.message("pagesTabsDenied"))
+        return
+      }
+      const listed = await api.listTabs().catch(() => [])
+      if (generationRef.current !== gen) return
+      setTabs(
+        listed.filter((tab) => shouldOfferCaptureMenu(tab.url) && !usedTabIds.includes(tab.id))
+      )
+    } finally {
+      if (generationRef.current === gen) setOpening(false)
     }
-    const listed = await api.listTabs().catch(() => [])
-    if (generationRef.current !== gen) return
-    setTabs(listed.filter((tab) => shouldOfferCaptureMenu(tab.url) && !usedTabIds.includes(tab.id)))
   }
 
   const pick = async (tab: TabRef) => {
@@ -151,12 +160,22 @@ export function ExtraPages({
         <Button
           size="sm"
           variant="outline"
-          disabled={full}
+          disabled={full || opening}
           onClick={() => void openPicker()}
           data-testid="extra-pages-add"
         >
           {api.message("pagesAdd")}
         </Button>
+        {opening && !tabs ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={cancelPicker}
+            data-testid="extra-pages-cancel-opening"
+          >
+            {api.message("cancel")}
+          </Button>
+        ) : null}
         {pages.length > 0 ? (
           <Badge variant={overBudget ? "destructive" : "outline"} data-testid="extra-pages-budget">
             {api.message("pagesBudget", [

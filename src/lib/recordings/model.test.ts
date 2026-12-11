@@ -352,5 +352,38 @@ describe("toPlaywright", () => {
       '  await page.getByRole("link", { name: "Next", exact: true }).click()\n' +
         '  await expect(page).toHaveURL("https://a.test/done")'
     )
+
+    // 4) After a link click already caused a URL assertion, a subsequent
+    //    back_forward or manual navigation MUST emit `page.goto`, not a second `toHaveURL`!
+    const afterBack = appendStep(linkSteps, {
+      action: "navigate",
+      url: "https://a.test/start",
+      navigation: "back_forward",
+      at: 500,
+    })
+    const backCode = toPlaywright({ ...recording, url: "https://a.test/start", steps: afterBack })
+    expect(backCode).toContain(
+      '  await expect(page).toHaveURL("https://a.test/done")\n' +
+        '  await page.goto("https://a.test/start")'
+    )
+
+    // 5) A reload that redirects to another URL emits `page.reload()` + `toHaveURL`,
+    //    not a bare `toHaveURL` blamed on an earlier ordinary click.
+    let redirectReload = appendStep([], { action: "navigate", url: "https://a.test/dash", at: 0 })
+    redirectReload = appendStep(redirectReload, click(100))
+    redirectReload = appendStep(redirectReload, {
+      action: "navigate",
+      url: "https://a.test/login",
+      navigation: "reload",
+      at: 500,
+    })
+    const redirectCode = toPlaywright({
+      ...recording,
+      url: "https://a.test/dash",
+      steps: redirectReload,
+    })
+    expect(redirectCode).toContain(
+      '  await page.reload()\n  await expect(page).toHaveURL("https://a.test/login")'
+    )
   })
 })

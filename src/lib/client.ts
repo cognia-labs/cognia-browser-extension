@@ -254,7 +254,7 @@ export interface HostClient {
    * A single-use ticket for the device socket (ADR-0228 §5). Spent by the
    * WebSocket upgrade within its lifetime; a fresh one per connection.
    */
-  socketTicket(): Promise<{ ticket: string; expiresIn: number }>
+  socketTicket(options?: CallOptions): Promise<{ ticket: string; expiresIn: number }>
   invalidate(): void
 }
 
@@ -402,16 +402,23 @@ export function createHostClient({
     uploadAbort: async (uploadId) => {
       await call<unknown>("browser_attachment_upload_abort", { uploadId })
     },
-    socketTicket: async () => {
+    socketTicket: async (options) => {
+      const signal = options?.signal
+      signal?.throwIfAborted()
       const path = "/api/auth/socket-ticket"
-      const body = await session.authorized("POST", path, async (auth) =>
-        expectCompanionJson(
-          fetchImpl(`${pairing.baseUrl}${path}`, {
-            method: "POST",
-            headers: { ...auth, "Content-Type": "application/json" },
-            body: JSON.stringify({ channel: "browser-companion" }),
-          })
-        )
+      const body = await raceAbort(
+        session.authorized("POST", path, async (auth) => {
+          signal?.throwIfAborted()
+          return expectCompanionJson(
+            fetchImpl(`${pairing.baseUrl}${path}`, {
+              method: "POST",
+              headers: { ...auth, "Content-Type": "application/json" },
+              body: JSON.stringify({ channel: "browser-companion" }),
+              ...(signal ? { signal } : {}),
+            })
+          )
+        }),
+        signal
       )
       if (typeof body.ticket !== "string" || typeof body.expiresIn !== "number") {
         throw new Error("socket ticket response is malformed")

@@ -111,10 +111,20 @@ test("blank installed notices and exact-version fallbacks fail closed", async ()
   })
 })
 
-test("D05: resolves source revision outside Git from GitHub archive folder name or COGNIA_SOURCE_REVISION", async () => {
+test("D05: resolves source revision outside Git from GitHub archive folder name or COGNIA_SOURCE_REVISION, even inside an unrelated parent Git repo", async () => {
   const sha = "d".repeat(40)
   const base = await mkdtemp(join(tmpdir(), "cognia-unpacked-"))
   try {
+    // Initialize an unrelated parent Git repo to verify unpacked subdirs NEVER
+    // silently inherit the parent repo's commit SHA.
+    const { execFileSync } = await import("node:child_process")
+    execFileSync("git", ["init"], { cwd: base, stdio: "ignore" })
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: base })
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: base })
+    await writeFile(join(base, "README.md"), "parent repo")
+    execFileSync("git", ["add", "README.md"], { cwd: base })
+    execFileSync("git", ["commit", "-m", "init"], { cwd: base, stdio: "ignore" })
+
     const archiveDir = join(base, `cognia-browser-extension-${sha}`)
     await mkdir(archiveDir)
     assert.deepEqual(resolveSourceRevision(archiveDir, {}), {

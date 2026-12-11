@@ -112,4 +112,30 @@ describe("RegionCropper", () => {
       height: 400,
     })
   })
+
+  it("handles clearing numeric bounds, stray pointer clicks, and small images without NaN or overflow (U15)", () => {
+    const { surface, onConfirm } = setup()
+    // Stray 0px click must not lock arrow keys at 100% bounds.
+    fireEvent.pointerDown(surface, { clientX: 10, clientY: 10, pointerId: 1 })
+    fireEvent.pointerUp(surface, { pointerId: 1 })
+    fireEvent.keyDown(surface, { key: "ArrowRight" })
+    fireEvent.keyDown(surface, { key: "Enter" })
+    expect(onConfirm).toHaveBeenLastCalledWith({ x: 240, y: 100, width: 400, height: 200 })
+
+    // Clearing width input temporarily leaves "" without snapping to 1 or emitting NaN.
+    const wInput = screen.getByTestId("region-w")
+    fireEvent.change(wInput, { target: { value: "" } })
+    expect(wInput).toHaveValue(null)
+    fireEvent.change(wInput, { target: { value: "40" } })
+    fireEvent.blur(wInput)
+    fireEvent.click(screen.getByTestId("region-confirm"))
+    const last = onConfirm.mock.calls.at(-1)![0] as {
+      x: number
+      y: number
+      width: number
+      height: number
+    }
+    expect(Number.isFinite(last.x) && Number.isFinite(last.width)).toBe(true)
+    expect(last.width).toBe(320)
+  })
 })

@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process"
+import { realpathSync } from "node:fs"
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises"
 import { basename, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -7,43 +8,59 @@ const SHA40 = /^[a-f0-9]{40}$/
 
 /**
  * Resolve the 40-hex source commit SHA for `SOURCE.txt` (D05):
- * 1. Inside a Git checkout: reads `git rev-parse HEAD` and dirty status.
- * 2. Outside Git (an unpacked GitHub source archive `<repo>-<sha>.tar.gz` or
- *    explicit `COGNIA_SOURCE_REVISION` / `GITHUB_SHA`): recovers the exact
- *    commit SHA without requiring `.git`, failing closed if no verified 40-hex
- *    SHA is available.
+ * 1. Explicit `COGNIA_SOURCE_REVISION` (for unpacked archives anywhere, even
+ *    inside an unrelated ancestor Git workspace).
+ * 2. Inside this repository's own Git checkout (`--show-toplevel` matches `root`):
+ *    reads `git rev-parse HEAD` and dirty status.
+ * 3. Outside Git: recovers the exact commit SHA from a GitHub commit archive
+ *    directory name (`<repo>-<40-hex-sha>`) or `GITHUB_SHA`, failing closed if
+ *    no verified 40-hex SHA is available.
  */
 export function resolveSourceRevision(root, env = process.env) {
+  const explicitOverride = (env.COGNIA_SOURCE_REVISION ?? "").trim()
+  if (SHA40.test(explicitOverride)) {
+    return { revision: explicitOverride, dirty: false, sourceState: "unpacked source archive" }
+  }
   try {
-    const revision = execFileSync("git", ["rev-parse", "HEAD"], {
+    const toplevel = execFileSync("git", ["rev-parse", "--show-toplevel"], {
       cwd: root,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim()
-    const dirty = Boolean(
-      execFileSync("git", ["status", "--porcelain"], {
+    // Only trust Git metadata when `root` itself is the repository root; an
+    // unpacked archive nested under an unrelated parent Git repo must NEVER
+    // inherit the parent repo's commit SHA.
+    if (toplevel && realpathSync(toplevel) === realpathSync(root)) {
+      const revision = execFileSync("git", ["rev-parse", "HEAD"], {
         cwd: root,
         encoding: "utf8",
         stdio: ["ignore", "pipe", "ignore"],
       }).trim()
-    )
-    if (SHA40.test(revision)) {
-      return {
-        revision,
-        dirty,
-        sourceState: dirty ? "local working changes" : "committed checkout",
+      const dirty = Boolean(
+        execFileSync("git", ["status", "--porcelain"], {
+          cwd: root,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+        }).trim()
+      )
+      if (SHA40.test(revision)) {
+        return {
+          revision,
+          dirty,
+          sourceState: dirty ? "local working changes" : "committed checkout",
+        }
       }
     }
   } catch {
     // No .git metadata (e.g., building from an unpacked source archive).
   }
-  const explicit = (env.COGNIA_SOURCE_REVISION ?? env.GITHUB_SHA ?? "").trim()
-  if (SHA40.test(explicit)) {
-    return { revision: explicit, dirty: false, sourceState: "unpacked source archive" }
-  }
   const folderMatch = basename(resolve(root)).match(/-([a-f0-9]{40})$/)
   if (folderMatch) {
     return { revision: folderMatch[1], dirty: false, sourceState: "unpacked source archive" }
+  }
+  const githubSha = (env.GITHUB_SHA ?? "").trim()
+  if (SHA40.test(githubSha)) {
+    return { revision: githubSha, dirty: false, sourceState: "unpacked source archive" }
   }
   throw new Error(
     "Source commit is required for archive attribution: build from a Git checkout at the pinned commit, unpack the GitHub commit archive (<repo>-<40-hex-sha>), or set COGNIA_SOURCE_REVISION=<40-hex-sha>"

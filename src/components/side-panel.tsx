@@ -129,6 +129,7 @@ import { sanitizeEdits } from "@ext/src/lib/inspect/style-edits"
 import { textChangesMarkdown, type TextChange } from "@ext/src/lib/inspect/text-edits"
 import { annotationsMarkdown, type Shape } from "@ext/src/lib/panel/annotations"
 import {
+  captureKeyOf,
   isEmptyDraft,
   mergeDraftWithEdits,
   parseDraft,
@@ -307,6 +308,17 @@ function hostOf(url: string | undefined): string | null {
   }
 }
 
+/** Whether two captured-page snapshots represent the same document (ignoring user title/body edits). */
+function sameCapturedDocument(a: CapturedPage | null, b: CapturedPage | null): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return (
+    a.tabId === b.tabId &&
+    a.rawUrl === b.rawUrl &&
+    (a.documentId ?? a.capturedAt) === (b.documentId ?? b.capturedAt)
+  )
+}
+
 export function SidePanel({ api, makeClient = createHostClient, now = systemNow }: SidePanelProps) {
   const [state, setState] = useState<PanelState>({ kind: "loading" })
   const captureCapability = state.kind === "ready" ? state.capability : LOCAL_CAPTURE_CAPABILITY
@@ -347,6 +359,18 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
   // A restored draft that had attachments the draft could not keep.
   const [droppedAttachments, setDroppedAttachments] = useState(0)
   const [preferences, updatePreferences] = usePreferences(api)
+  /** Latest blocked-hosts list read via ref so preferences hydration never tears down claim effects (U09). */
+  const blockedHostsRef = useRef(preferences.blockedHosts)
+  useEffect(() => {
+    blockedHostsRef.current = preferences.blockedHosts
+  }, [preferences.blockedHosts])
+  const unmountedRef = useRef(false)
+  useEffect(
+    () => () => {
+      unmountedRef.current = true
+    },
+    []
+  )
   const [view, setView] = usePanelView(api)
   const [includeFullUrl, setIncludeFullUrl] = useState(false)
   const [submitting, setSubmitting] = useState(false)
@@ -451,6 +475,10 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
   const startMeasureRef = useRef<((tabId?: number) => Promise<void>) | null>(null)
   const startTextEditingRef = useRef<((tabId?: number) => Promise<void>) | null>(null)
   const clientRef = useRef<HostClient | null>(null)
+  /** Aborts any in-flight attachment upload or submit request on disconnect/local-mode/re-pair (U02). */
+  const submitAbortRef = useRef<AbortController | null>(null)
+  /** Active Stop submission ids in flight so overlapping clicks cannot corrupt `stopping` (U08). */
+  const stoppingRef = useRef<string | null>(null)
   /** Bumped on every disconnect, local-mode switch, pairing, or client replacement. */
   const connectionEpochRef = useRef(0)
   /** Bumped on explicit disconnect so in-flight writes know the pairing was wiped. */
@@ -826,16 +854,37 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     setNextPageToken(next.nextPageToken)
   }, [resolveConnection])
 
-  const enterLocalMode = useCallback(async () => {
+  /** Reset all per-connection transient state synchronously across Host/mode transitions (U02, U07, U08, U12). */
+  const resetConnectionState = useCallback(() => {
     connectionEpochRef.current += 1
     queryEpochRef.current += 1
     firstPageSeqRef.current += 1
     loadMoreSeqRef.current += 1
+    submitAbortRef.current?.abort()
+    submitAbortRef.current = null
     confirmedTerminalRef.current.clear()
     answerMetaRef.current.clear()
+    answerFetchedAtRef.current = {}
+    askedForReasonRef.current.clear()
+    pollNotBeforeRef.current = 0
+    stoppingRef.current = null
+    olderCountRef.current = 0
+    queryRef.current = ""
+    setQuery("")
+    setOlderItems([])
+    setNextPageToken(undefined)
     setLoadingMore(false)
+    setStopping(null)
     setSubmitting(false)
     setUploadProgress({})
+    setAnswers({})
+    setExpanded([])
+    setFailureCodes({})
+  }, [])
+
+  const enterLocalMode = useCallback(async () => {
+    resetConnectionState()
+    setUnsavedPairing(null)
     offerCaptureAccess(null)
     clientRef.current?.invalidate()
     clientRef.current = null
@@ -850,18 +899,10 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     } catch {
       setState({ kind: "storage-error" })
     }
-  }, [api, updatePreferences, offerCaptureAccess, setView])
+  }, [api, resetConnectionState, updatePreferences, offerCaptureAccess, setView])
 
   const connectHost = useCallback(async () => {
-    connectionEpochRef.current += 1
-    queryEpochRef.current += 1
-    firstPageSeqRef.current += 1
-    loadMoreSeqRef.current += 1
-    confirmedTerminalRef.current.clear()
-    answerMetaRef.current.clear()
-    setLoadingMore(false)
-    setSubmitting(false)
-    setUploadProgress({})
+    resetConnectionState()
     offerCaptureAccess(null)
     try {
       await api.remove([STORAGE_KEYS.localMode])
@@ -870,7 +911,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     } catch {
       setState({ kind: "storage-error" })
     }
-  }, [api, connect, offerCaptureAccess])
+  }, [api, connect, offerCaptureAccess, resetConnectionState])
 
   useEffect(() => {
     let cancelled = false
@@ -928,7 +969,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
       // the preview cannot offer the choice back.
       const decision = normalizeCaptureUrl(tab.url, false)
       if (!decision.ok) return { ok: false, message: api.message("captureRestricted") }
-      if (isBlockedUrl(tab.url, preferences.blockedHosts)) {
+      if (isBlockedUrl(tab.url, blockedHostsRef.current)) {
         return { ok: false, message: api.message("captureBlocked") }
       }
       if (intent.expectedUrl && tab.url !== intent.expectedUrl) {
@@ -950,8 +991,12 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
         if (/extensions gallery cannot be scripted/i.test(detail))
           return { ok: false, message: api.message("captureRestricted") }
         if (/cannot access contents|host permission|permission denied/i.test(detail)) {
-          // Answered, not offered here: only the capture still wanted may put
-          // a permission prompt on screen.
+          // Verify the tab has not navigated away before offering a site grant
+          // for `tab.url`'s origin (U01: never prompt for a stale origin).
+          const liveTab = await api.tabById(tab.id).catch(() => null)
+          if (liveTab && liveTab.url !== tab.url) {
+            return { ok: false, message: api.message("captureNavigated") }
+          }
           return {
             ok: false,
             message: api.message("captureNoGrant"),
@@ -971,13 +1016,13 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
         return { ok: false, message: api.message("captureReadFailed") }
       }
       // Bind extracted body, title, URL, extras and permissions to the SAME
-      // live document (U01). If the tab navigated (same-origin, cross-origin,
-      // or SPA route change) between reading the tab snapshot and extracting
-      // the document, reject the mismatched capture and prompt re-capture.
-      const actualRawUrl = capture.url || tab.url
+      // live document (U01). Require the extracted document URL and reject
+      // whenever the tab navigated (same-origin, cross-origin, or SPA route).
+      if (!capture.url) return { ok: false, message: api.message("captureReadFailed") }
+      const actualRawUrl = capture.url
       const actualDecision = normalizeCaptureUrl(actualRawUrl, false)
       if (!actualDecision.ok) return { ok: false, message: api.message("captureRestricted") }
-      if (isBlockedUrl(actualRawUrl, preferences.blockedHosts)) {
+      if (isBlockedUrl(actualRawUrl, blockedHostsRef.current)) {
         return { ok: false, message: api.message("captureBlocked") }
       }
       if (actualRawUrl !== tab.url || (intent.expectedUrl && actualRawUrl !== intent.expectedUrl)) {
@@ -992,7 +1037,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
           : null
       if (transcript !== null) {
         const afterTranscript = await api.tabById(tab.id).catch(() => null)
-        if (afterTranscript && afterTranscript.url !== actualRawUrl) {
+        if (!afterTranscript || afterTranscript.url !== actualRawUrl) {
           return { ok: false, message: api.message("captureNavigated") }
         }
       }
@@ -1017,7 +1062,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
       const asked = requested === "auto" ? page : { ...page, selection: null }
       return { ok: true, page: withoutUnsupported(asked, features) }
     },
-    [api, now, preferences.blockedHosts]
+    [api, now]
   )
 
   /**
@@ -1079,6 +1124,12 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
       setSubmitError(null)
       // A new capture is a new submission: whatever the previous one left
       // stalled belongs to the page that was on screen then.
+      // A new capture is a new submission: forget any previously accepted
+      // leftover pending marker so an intentional re-capture of the same page
+      // can submit cleanly (U11).
+      if (pendingSubmissionRef.current?.receipt === "accepted") {
+        forgetPendingSubmission()
+      }
       setStalled(null)
       setStaleTab(false)
       setScope(wanted)
@@ -1108,6 +1159,11 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
       setDevReport((current) => (current && !onPage(current, pageTab, pageUrl) ? null : current))
       setTextChanges((current) => (current && !onPage(current, pageTab, pageUrl) ? null : current))
       setInsights((current) => insightsForTab(current, pageTab, pageUrl))
+      // Sync `capturedRef` immediately so synchronous follow-ups (`startPick`,
+      // `attachImageFromUrl`, `grantCaptureAccess`) see the new document before
+      // React commits effects (U01, U05).
+      capturedRef.current = outcome.page
+      retainedCaptureRef.current = outcome.page
       setState((current) =>
         current.kind === "ready" || current.kind === "local"
           ? { ...current, captured: outcome.page }
@@ -1115,13 +1171,22 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
       )
       return outcome.page
     },
-    [api, now, readPage, releasePicks, releaseMeasurements, offerCaptureAccess]
+    [
+      api,
+      forgetPendingSubmission,
+      now,
+      readPage,
+      releasePicks,
+      releaseMeasurements,
+      offerCaptureAccess,
+    ]
   )
 
   /**
    * Fetch a right-clicked image's bytes as an attachment, when the Host takes
    * attachments and the browser lets the extension read that address. Bound to
-   * `ownerCapture` so a late fetch never attaches to a different page (U01).
+   * `ownerCapture`'s document identity so a late fetch never attaches to a
+   * different page, while still succeeding across user text edits (U01).
    */
   const attachImageFromUrl = useCallback(
     async (url: string, ownerCapture?: CapturedPage | null) => {
@@ -1129,7 +1194,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
       const limits = resolveBrowserContextLimits(limitsRef.current)
       try {
         const fetched = await api.fetchBytes(url, limits.attachmentBytes)
-        if (ownerCapture && capturedRef.current !== ownerCapture) return
+        if (ownerCapture && !sameCapturedDocument(capturedRef.current, ownerCapture)) return
         const mediaType = sniffMediaType(fetched.bytes, fetched.mediaType)
         if (
           !BROWSER_ATTACHMENT_MEDIA_TYPES.includes(mediaType) ||
@@ -1154,13 +1219,43 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
               ]
         )
       } catch {
-        if (!ownerCapture || capturedRef.current === ownerCapture) {
+        if (!ownerCapture || sameCapturedDocument(capturedRef.current, ownerCapture)) {
           setSubmitError(api.message("attachImageUnreadable"))
         }
       }
     },
     [api]
   )
+
+  // Invalidate a pending capture permission prompt automatically if it expires
+  // or its target tab navigates/closes before the user clicks Allow (U05).
+  useEffect(() => {
+    if (!captureAccess) return
+    const req = captureAccess
+    const remaining = Math.max(0, CAPTURE_REQUEST_TTL_MS - (now() - req.createdAt))
+    const expiryTimer = setTimeout(() => {
+      if (captureAccessRef.current !== req) return
+      offerCaptureAccess(null)
+      setSubmitError(api.message("captureAccessExpired"))
+    }, remaining)
+    const verifyTab = async () => {
+      if (captureAccessRef.current !== req || req.kind !== "site") return
+      const live = await api.tabById(req.tabId).catch(() => null)
+      if (captureAccessRef.current !== req) return
+      if (!live || live.url !== req.expectedUrl) {
+        offerCaptureAccess(null)
+        setSubmitError(api.message("captureAccessChanged"))
+      }
+    }
+    const poll = req.kind === "site" ? setInterval(() => void verifyTab(), 1_500) : undefined
+    const onFocus = () => void verifyTab()
+    window.addEventListener("focus", onFocus)
+    return () => {
+      clearTimeout(expiryTimer)
+      if (poll) clearInterval(poll)
+      window.removeEventListener("focus", onFocus)
+    }
+  }, [api, captureAccess, now, offerCaptureAccess])
 
   const grantCaptureAccess = useCallback(async () => {
     const request = captureAccessRef.current
@@ -1201,7 +1296,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
         return
       }
       const decision = normalizeCaptureUrl(tab.url)
-      if (!decision.ok || isBlockedUrl(tab.url, preferences.blockedHosts)) {
+      if (!decision.ok || isBlockedUrl(tab.url, blockedHostsRef.current)) {
         offerCaptureAccess(null)
         setSubmitError(api.message(decision.ok ? "captureBlocked" : "captureRestricted"))
         return
@@ -1240,12 +1335,16 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
           ...(request.link ? { link: request.link } : {}),
           ...(request.image ? { image: request.image } : {}),
         },
-        { expectedUrl: request.expectedUrl }
+        {
+          expectedUrl: request.expectedUrl,
+          ...(request.followUp ? { followUp: request.followUp } : {}),
+          ...(request.targetView ? { targetView: request.targetView } : {}),
+        }
       )
       if (!captured) return
-      // Re-verify the tab stayed on the same document before running follow-up.
+      // Re-verify the tab is still open and on the exact same document before running follow-up.
       const liveTab = await api.tabById(tab.id).catch(() => null)
-      if (liveTab && liveTab.url !== captured.rawUrl) {
+      if (!liveTab || liveTab.url !== captured.rawUrl) {
         setSubmitError(api.message("captureNavigated"))
         return
       }
@@ -1282,84 +1381,72 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     } finally {
       setGrantingCaptureAccess(false)
     }
-  }, [
-    api,
-    attachImageFromUrl,
-    grantingCaptureAccess,
-    now,
-    offerCaptureAccess,
-    preferences.blockedHosts,
-    runCapture,
-    setView,
-  ])
+  }, [api, attachImageFromUrl, grantingCaptureAccess, now, offerCaptureAccess, runCapture, setView])
 
   /**
    * Act on a window-scoped capture handoff claimed atomically from the worker
-   * (U09, U14). Never reads or leaves payloads in `chrome.storage.local`.
+   * (U09, U14). Checks `unmountedRef` rather than effect teardown after claim
+   * so an effect re-run never discards an already-claimed handoff.
    */
-  const consumeCaptureRequest = useCallback(
-    async (isCancelled: () => boolean) => {
-      if (isCancelled()) return
-      const request: CaptureRequest | null = await api.claimCaptureRequest().catch(() => null)
-      if (!request || isCancelled()) return
-      const identity =
-        request.requestId ?? `${request.tabId}:${request.mode}:${request.requestedAt}`
-      if (consumedCaptureRef.current === identity) return
-      consumedCaptureRef.current = identity
-      if (!isFreshCaptureRequest(request, now())) return
-      const scopeFor: Record<CaptureRequest["mode"], CaptureScope> = {
-        auto: "auto",
-        selection: "auto",
-        page: "page",
-        article: "article",
-        link: "auto",
-        image: "auto",
-        inspect: "auto",
+  const consumeCaptureRequest = useCallback(async () => {
+    if (unmountedRef.current) return
+    const request: CaptureRequest | null = await api.claimCaptureRequest().catch(() => null)
+    if (!request || unmountedRef.current) return
+    const identity = request.requestId ?? `${request.tabId}:${request.mode}:${request.requestedAt}`
+    if (consumedCaptureRef.current === identity) return
+    consumedCaptureRef.current = identity
+    if (!isFreshCaptureRequest(request, now())) return
+    const scopeFor: Record<CaptureRequest["mode"], CaptureScope> = {
+      auto: "auto",
+      selection: "auto",
+      page: "page",
+      article: "article",
+      link: "auto",
+      image: "auto",
+      inspect: "auto",
+    }
+    const targetView: "send" | "inspect" = request.mode === "inspect" ? "inspect" : "send"
+    const followUp: CaptureFollowUp | undefined =
+      request.mode === "inspect"
+        ? { kind: "pick" }
+        : request.quickAction
+          ? { kind: "quick-action", action: request.quickAction }
+          : request.instruction
+            ? { kind: "instruction", text: request.instruction }
+            : request.srcUrl
+              ? { kind: "attach-image", url: request.srcUrl }
+              : undefined
+    // Switch to the target view up front so any in-place permission prompt
+    // appears right where the user asked to work (U05).
+    setView(targetView)
+    const captured = await runCapture(
+      scopeFor[request.mode],
+      request.tabId,
+      {
+        ...(request.linkUrl
+          ? {
+              link: {
+                url: request.linkUrl,
+                ...(request.linkText ? { text: request.linkText } : {}),
+              },
+            }
+          : {}),
+        ...(request.srcUrl ? { image: { url: request.srcUrl } } : {}),
+      },
+      {
+        ...(request.pageUrl ? { expectedUrl: request.pageUrl } : {}),
+        ...(followUp ? { followUp } : {}),
+        targetView,
       }
-      const targetView: "send" | "inspect" = request.mode === "inspect" ? "inspect" : "send"
-      const followUp: CaptureFollowUp | undefined =
-        request.mode === "inspect"
-          ? { kind: "pick" }
-          : request.quickAction
-            ? { kind: "quick-action", action: request.quickAction }
-            : request.instruction
-              ? { kind: "instruction", text: request.instruction }
-              : request.srcUrl
-                ? { kind: "attach-image", url: request.srcUrl }
-                : undefined
-      // Switch to the target view up front so any in-place permission prompt
-      // appears right where the user asked to work (U05).
-      setView(targetView)
-      const captured = await runCapture(
-        scopeFor[request.mode],
-        request.tabId,
-        {
-          ...(request.linkUrl
-            ? {
-                link: {
-                  url: request.linkUrl,
-                  ...(request.linkText ? { text: request.linkText } : {}),
-                },
-              }
-            : {}),
-          ...(request.srcUrl ? { image: { url: request.srcUrl } } : {}),
-        },
-        {
-          ...(request.pageUrl ? { expectedUrl: request.pageUrl } : {}),
-          ...(followUp ? { followUp } : {}),
-          targetView,
-        }
-      )
-      if (!captured) return
-      // The picker starts on the page the gesture named, under its grant.
-      if (request.mode === "inspect") await startPickRef.current?.(request.tabId)
-      if (request.quickAction)
-        setInstruction(quickActionInstruction(request.quickAction, api.message))
-      else if (request.instruction) setInstruction(request.instruction)
-      if (request.srcUrl) await attachImageFromUrl(request.srcUrl, captured)
-    },
-    [api, now, runCapture, attachImageFromUrl, setView]
-  )
+    )
+    if (!captured || unmountedRef.current) return
+    // The picker starts on the page the gesture named, under its grant.
+    if (request.mode === "inspect") await startPickRef.current?.(request.tabId)
+    if (request.quickAction)
+      setInstruction(quickActionInstruction(request.quickAction, api.message))
+    else if (request.instruction) setInstruction(request.instruction)
+    if (request.srcUrl) await attachImageFromUrl(request.srcUrl, captured)
+  }, [api, now, runCapture, attachImageFromUrl, setView])
 
   // Pick up a recorded capture once the panel is connected — and keep picking
   // them up while it stays open. The worker holds handoffs per window in
@@ -1367,17 +1454,14 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
   const ready = state.kind === "ready" || state.kind === "local"
   useEffect(() => {
     if (!ready) return
-    let cancelled = false
-    const isCancelled = () => cancelled
     const pickUp = () => {
-      void consumeCaptureRequest(isCancelled).catch(() => undefined)
+      void consumeCaptureRequest().catch(() => undefined)
     }
     pickUp()
     const stop = api.onSessionChange(CAPTURE_HANDOFFS_KEY, (value) => {
       if (value !== null) pickUp()
     })
     return () => {
-      cancelled = true
       stop()
     }
   }, [ready, api, consumeCaptureRequest])
@@ -1606,10 +1690,13 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
         timer = setTimeout(() => void tick(), pollMs)
         return
       }
+      const sentClient = clientRef.current
+      if (!sentClient) {
+        timer = setTimeout(() => void tick(), pollMs)
+        return
+      }
+      const sentConn = connectionEpochRef.current
       try {
-        const sentClient = clientRef.current
-        if (!sentClient) return
-        const sentConn = connectionEpochRef.current
         const sentQueryEpoch = queryEpochRef.current
         const seq = ++firstPageSeqRef.current
         const search = queryRef.current.trim()
@@ -1659,9 +1746,12 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
       } catch (error) {
         // A failed poll is not a state change: the pairing is still good and
         // the next tick may succeed. Only an explicit refusal demotes us. A
-        // Host that said how long to wait is given that long.
-        const wait = companionRetryAfterMs(error)
-        if (wait !== null) pollNotBeforeRef.current = Date.now() + wait
+        // Host that said how long to wait is given that long (only for the
+        // current connection — U07).
+        if (connectionEpochRef.current === sentConn && clientRef.current === sentClient) {
+          const wait = companionRetryAfterMs(error)
+          if (wait !== null) pollNotBeforeRef.current = Date.now() + wait
+        }
       }
       timer = setTimeout(() => void tick(), pollMs)
     }
@@ -1695,31 +1785,46 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
           if (prev && prev.connectionEpoch === sentConn) {
             // Once terminal, never regress to a non-terminal partial read.
             if (prev.terminal && !isTerminal) return
-            // Once a terminal answer is shown, ignore older or empty terminal reads.
-            if (prev.terminal && isTerminal && prev.hasAnswer) {
-              const newer =
-                updatedAt > prev.updatedAt ||
-                answeredAt > prev.answeredAt ||
-                (generation > prev.generation && updatedAt >= prev.updatedAt && hasAnswer)
-              if (!newer || !hasAnswer) return
+            // Once terminal, ignore older/stale terminal reads or empty ones
+            // when a terminal answer is already displayed (U12).
+            if (prev.terminal && isTerminal) {
+              if (prev.hasAnswer) {
+                const newer =
+                  updatedAt > prev.updatedAt ||
+                  answeredAt > prev.answeredAt ||
+                  (generation > prev.generation && updatedAt >= prev.updatedAt)
+                if (!newer || !hasAnswer) return
+              } else if (
+                updatedAt < prev.updatedAt ||
+                (updatedAt === prev.updatedAt && generation < prev.generation)
+              ) {
+                return
+              }
             }
             // Among non-terminal partial reads, keep only monotonic progress.
             if (!prev.terminal && !isTerminal) {
               if (generation < prev.generation || updatedAt < prev.updatedAt) return
             }
           }
+          // If an empty terminal status arrives after a partial text, keep the
+          // empty state consistent between UI and `answerMetaRef` (U12).
+          const keepExistingText = Boolean(
+            prev?.connectionEpoch === sentConn && prev.hasAnswer && !hasAnswer
+          )
           answerMetaRef.current.set(submissionId, {
             connectionEpoch: sentConn,
             generation: Math.max(generation, prev?.generation ?? 0),
             terminal: isTerminal || Boolean(prev?.terminal && prev.connectionEpoch === sentConn),
             updatedAt: Math.max(updatedAt, prev?.updatedAt ?? 0),
             answeredAt: Math.max(answeredAt, prev?.answeredAt ?? 0),
-            hasAnswer: hasAnswer || Boolean(prev?.hasAnswer && prev.connectionEpoch === sentConn),
+            hasAnswer: keepExistingText ? true : hasAnswer,
           })
-          setAnswers((current) => ({
-            ...current,
-            [submissionId]: { text: detail.text, truncated: detail.truncated },
-          }))
+          if (!keepExistingText) {
+            setAnswers((current) => ({
+              ...current,
+              [submissionId]: { text: detail.text, truncated: detail.truncated },
+            }))
+          }
         })
         .catch(() => {
           if (connectionEpochRef.current !== sentConn || clientRef.current !== sentClient) return
@@ -1788,8 +1893,9 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
   const stopTask = useCallback(
     async (submissionId: string) => {
       const sentClient = clientRef.current
-      if (!sentClient) return
+      if (!sentClient || stoppingRef.current !== null) return
       const sentConn = connectionEpochRef.current
+      stoppingRef.current = submissionId
       setStopping(submissionId)
       setSubmitError(null)
       try {
@@ -1822,12 +1928,17 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
             current.kind === "ready" ? { ...current, recent: patchRows(current.recent) } : current
           )
           setOlderItems((current) => patchRows(current))
+        } else {
+          // Neither the cancel receipt nor fallback `get` confirmed a status:
+          // surface feedback instead of silently re-enabling Stop (U08).
+          setSubmitError(stopFailureMessage(undefined, api.message))
         }
         await refreshRecent()
       } catch (error) {
         if (connectionEpochRef.current !== sentConn || clientRef.current !== sentClient) return
         setSubmitError(stopFailureMessage((error as { code?: string })?.code, api.message))
       } finally {
+        if (stoppingRef.current === submissionId) stoppingRef.current = null
         if (connectionEpochRef.current === sentConn) setStopping(null)
       }
     },
@@ -1852,12 +1963,10 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
 
   const onPair = useCallback(
     async (code: string) => {
-      connectionEpochRef.current += 1
-      setSubmitting(false)
-      setUploadProgress({})
+      resetConnectionState()
       setDisconnected(false)
       setLocalCleared(false)
-      setUnsavedPairing(null)
+      setStalled(null)
       setState({ kind: "pairing" })
       let granted = false
       try {
@@ -1889,9 +1998,11 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
         setState({ kind: "unpaired", failure: outcome.failure })
         return
       }
+      // Clear any previous unsaved pairing only after a new registration succeeds (U06).
+      setUnsavedPairing(null)
       await finalizePairing(outcome.pairing)
     },
-    [api, finalizePairing]
+    [api, finalizePairing, resetConnectionState]
   )
 
   const onSubmit = useCallback(async () => {
@@ -2118,8 +2229,10 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
         pending !== null && pending.digest === digest && isPendingForOwner(pending, sentOwner)
       const submissionId = reuse ? pending.submissionId : crypto.randomUUID()
       let attemptKey = reuse ? pending.attemptKey : submissionId
-      let redrive =
-        reuse && (pending.receipt === "host_unavailable" || stalled?.submissionId === submissionId)
+      // Single source of truth for redrive: only an explicit `host_unavailable`
+      // receipt advances the attempt key. A lost redrive response leaves
+      // `receipt: "unknown"` and MUST reuse the redrive attempt key (U03).
+      let redrive = reuse && pending.receipt === "host_unavailable"
 
       // Legacy records lacked `attemptKey`/`receipt`: reconcile against Host
       // status once before choosing between replay, redrive, or settling.
@@ -2159,12 +2272,23 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
         return
       }
       if (!isConnectionCurrent()) {
-        if (disconnectEpochRef.current !== sentDisconnectEpoch) {
+        // Only remove if we disconnected and no newer connection wrote its own pending record.
+        if (
+          disconnectEpochRef.current !== sentDisconnectEpoch &&
+          pendingSubmissionRef.current === null
+        ) {
           void api.remove([STORAGE_KEYS.pendingSubmission]).catch(() => undefined)
         }
         return
       }
       pendingSubmissionRef.current = record
+      // Clear stalled banner once we commit the new unknown-outcome attempt so a
+      // lost redrive response inside the same session reuses `attemptKey` (U03).
+      if (redrive) setStalled(null)
+
+      const submitAbort = new AbortController()
+      submitAbortRef.current?.abort()
+      submitAbortRef.current = submitAbort
 
       const attachmentRefs: BrowserAttachmentRefV1[] = []
       if (sendsAttachments) {
@@ -2175,6 +2299,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
             attachmentRefs.push(
               await uploadAttachment(sentClient, submissionId, attachment, {
                 maxBytes: limits.attachmentBytes,
+                signal: submitAbort.signal,
                 onProgress: (sent, total) => {
                   if (!isConnectionCurrent()) return
                   setUploadProgress((current) => ({
@@ -2187,7 +2312,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
             if (!isConnectionCurrent()) return
           }
         } finally {
-          setUploadProgress({})
+          if (isConnectionCurrent()) setUploadProgress({})
         }
       }
       if (!isConnectionCurrent()) return
@@ -2295,15 +2420,30 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     releaseMeasurements,
     releasePicks,
     scope,
-    stalled,
     state,
     targetParams,
     workspaceId,
   ])
 
+  // Clear the stalled banner if the user edits what would be sent (since the
+  // digest changed and the next Send is a new logical submission — U03).
+  useEffect(() => {
+    setStalled(null)
+  }, [
+    instruction,
+    scope,
+    workspaceId,
+    preferredTargetId,
+    targetParams,
+    attachments.length,
+    extraPages.length,
+    includeFullUrl,
+  ])
+
   // Reconcile any leftover pending submission on reconnect: retry failed
-  // cleanup for accepted records without touching an updated draft, or upgrade
-  // a stalled record visible in `recent`.
+  // cleanup for accepted records ONLY when no unsettled draft is on screen
+  // (otherwise keep the `accepted` marker so clicking Send reconciles without
+  // minting a duplicate submission id — U02, U11).
   useEffect(() => {
     if (state.kind !== "ready") return
     const owner = pairingOwnerOf(state.pairing)
@@ -2311,7 +2451,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
       const pending = pendingSubmissionRef.current
       if (!pending || !isPendingForOwner(pending, owner)) return
       if (pending.receipt === "accepted") {
-        void clearPendingSubmission(pending)
+        if (!capturedRef.current) void clearPendingSubmission(pending)
         return
       }
       const match = state.recent.find((entry) => entry.submissionId === pending.submissionId)
@@ -2356,12 +2496,17 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     ])
       .then(([storedDraft, storedEdits]) => {
         if (cancelled) return
+        // Do not overwrite a fresh capture or handoff that already landed
+        // before session hydration finished (U04).
+        if (capturedRef.current !== null) return
         const draft = mergeDraftWithEdits(
           parseDraft(storedDraft, now()),
           parseDraftEdits(storedEdits, now())
         )
         if (draft && !isEmptyDraft(draft)) {
           draftRevRef.current = Math.max(draftRevRef.current, draft.rev ?? 0)
+          capturedRef.current = draft.captured
+          retainedCaptureRef.current = draft.captured
           setState((current) =>
             (current.kind === "ready" || current.kind === "local") && !current.captured
               ? { ...current, captured: draft.captured }
@@ -2391,6 +2536,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
   }, [api, ready, now])
 
   const capturedTitle = captured0?.title
+  const capturedKey = captured0 ? captureKeyOf(captured0) : null
   const capturedEditMode = captured0
     ? captureModeFor(captured0, scope, captureCapability.features ?? [])
     : null
@@ -2402,9 +2548,28 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
       ? editableText(captured0, capturedEditMode)
       : null
 
-  // Persist lightweight draft edits IMMEDIATELY to session memory (U04) so
-  // closing the panel within the bulk-save window never loses the latest edit.
-  // Never writes captured text or instructions to `chrome.storage.local`.
+  // Latest lightweight fields read by the bulk persistence effect via ref so
+  // typing never cancels or starves saving the captured page (U04).
+  const lightDraftRef = useRef({
+    instruction,
+    scope,
+    workspaceId,
+    preferredTargetId,
+    targetParams,
+    includeFullUrl,
+  })
+  lightDraftRef.current = {
+    instruction,
+    scope,
+    workspaceId,
+    preferredTargetId,
+    targetParams,
+    includeFullUrl,
+  }
+
+  // Persist lightweight draft edits IMMEDIATELY to session memory (U04) with
+  // `captureKey` so closing within any window never loses edits or grafts them
+  // across pages. Never writes captured text or instructions to `storage.local`.
   useEffect(() => {
     if (!ready || !draftHydrated) return
     const rev = ++draftRevRef.current
@@ -2415,6 +2580,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     const edits: DraftEdits = {
       v: 1,
       rev,
+      ...(capturedKey ? { captureKey: capturedKey } : {}),
       instruction,
       scope,
       workspaceId,
@@ -2438,6 +2604,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     captured0,
     capturedEditMode,
     capturedEditedText,
+    capturedKey,
     capturedTitle,
     draftHydrated,
     extraPages,
@@ -2451,22 +2618,26 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     workspaceId,
   ])
 
-  // Persist heavier captured materials into session memory, stamped with the
-  // current revision so reopen merges bulk materials with any newer edit rev.
+  // Persist heavier captured materials into session memory independently of
+  // keystroke edits (U04): writes immediately when the captured page itself
+  // changes/clears so a fresh capture + instant typing + immediate close never
+  // loses the page or mismatches `DraftEdits`.
+  const lastSavedCaptureKeyRef = useRef<string | null>(null)
   useEffect(() => {
     if (!ready || !draftHydrated) return
-    const timer = setTimeout(() => {
+    const writeBulk = () => {
+      const light = lightDraftRef.current
       const draft: PanelDraft = {
         v: 1,
         rev: draftRevRef.current,
         captured: captured0,
         extraPages,
-        scope,
-        instruction,
-        workspaceId,
-        targetId: preferredTargetId,
-        targetParams,
-        includeFullUrl,
+        scope: light.scope,
+        instruction: light.instruction,
+        workspaceId: light.workspaceId,
+        targetId: light.preferredTargetId,
+        targetParams: light.targetParams,
+        includeFullUrl: light.includeFullUrl,
         droppedAttachments: attachments.length,
         picks,
         measurements,
@@ -2482,23 +2653,30 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
           setSubmitError(api.message("draftSaveFailed"))
         })
       }
-    }, 400)
+    }
+    if (capturedKey !== lastSavedCaptureKeyRef.current) {
+      lastSavedCaptureKeyRef.current = capturedKey
+      writeBulk()
+      return
+    }
+    const timer = setTimeout(writeBulk, 250)
     return () => clearTimeout(timer)
   }, [
     api,
     attachments.length,
     captured0,
+    capturedKey,
     devReport,
     draftHydrated,
     extraPages,
     includeFullUrl,
     insights,
     instruction,
-    ready,
     measurements,
     now,
     picks,
     preferredTargetId,
+    ready,
     scope,
     targetParams,
     textChanges,
@@ -2590,7 +2768,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
           setSubmitError(api.message("captureRestricted"))
           return null
         }
-        if (isBlockedUrl(tab.url, preferences.blockedHosts)) {
+        if (isBlockedUrl(tab.url, blockedHostsRef.current)) {
           setSubmitError(api.message("captureBlocked"))
           return null
         }
@@ -2611,13 +2789,16 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
       }
       return tab
     },
-    [api, captured0, now, offerCaptureAccess, preferences.blockedHosts]
+    [api, captured0, now, offerCaptureAccess]
   )
 
   const onAttach = useCallback(
     async (action: AttachAction, explicitTabId?: number) => {
       setSubmitError(null)
       setAttachBusy(action)
+      const mismatchMessage = api.message(
+        explicitTabId !== undefined ? "toolbarTargetStale" : "captureNavigated"
+      )
       try {
         const tab =
           explicitTabId !== undefined
@@ -2631,7 +2812,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
         const sourceUrl = tab.url
         const sourceCapture = capturedRef.current
         const isSourceStillValid = async (): Promise<boolean> => {
-          if (capturedRef.current !== sourceCapture) return false
+          if (!sameCapturedDocument(capturedRef.current, sourceCapture)) return false
           if (
             capturedRef.current !== null &&
             (capturedRef.current.tabId !== sourceTabId || capturedRef.current.rawUrl !== sourceUrl)
@@ -2639,7 +2820,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
             return false
           }
           const live = await api.tabById(sourceTabId).catch(() => null)
-          if (live && live.url !== sourceUrl) return false
+          if (!live || live.url !== sourceUrl) return false
           return true
         }
         const limits = resolveBrowserContextLimits(limitsRef.current)
@@ -2658,12 +2839,12 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
             return
           }
           if (!(await isSourceStillValid())) {
-            setSubmitError(api.message("toolbarTargetStale"))
+            setSubmitError(mismatchMessage)
             return
           }
           const fetched = await api.fetchBytes(tab.url, limits.attachmentBytes)
           if (!(await isSourceStillValid())) {
-            setSubmitError(api.message("toolbarTargetStale"))
+            setSubmitError(mismatchMessage)
             return
           }
           if (sniffMediaType(fetched.bytes, fetched.mediaType) !== "application/pdf") {
@@ -2682,7 +2863,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
         if (action === "full-page") {
           const shot = await captureFullPage(api, tab, sleep)
           if (!(await isSourceStillValid())) {
-            setSubmitError(api.message("toolbarTargetStale"))
+            setSubmitError(mismatchMessage)
             return
           }
           const attachment = screenshotAttachment(
@@ -2697,7 +2878,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
         }
         const visible = await captureVisible(api, tab, sleep)
         if (!(await isSourceStillValid())) {
-          setSubmitError(api.message("toolbarTargetStale"))
+          setSubmitError(mismatchMessage)
           return
         }
         if (action === "region") {
@@ -2736,14 +2917,14 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
       const source = regionSource
       setRegionSource(null)
       if (!source) return
-      if (capturedRef.current !== source.capture) {
-        setSubmitError(api.message("toolbarTargetStale"))
+      if (!sameCapturedDocument(capturedRef.current, source.capture)) {
+        setSubmitError(api.message("captureNavigated"))
         return
       }
       try {
         const base64 = await api.cropImage(source.src, rect)
-        if (capturedRef.current !== source.capture) {
-          setSubmitError(api.message("toolbarTargetStale"))
+        if (!sameCapturedDocument(capturedRef.current, source.capture)) {
+          setSubmitError(api.message("captureNavigated"))
           return
         }
         addAttachment(screenshotAttachment(crypto.randomUUID(), base64, now(), "region"))
@@ -2870,10 +3051,12 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
    * tool's follow-up intent if a permission prompt is needed — U05).
    */
   const ensureCapture = useCallback(
-    async (tab: TabRef, followUp?: CaptureFollowUp): Promise<CapturedPage | null> =>
-      captured0 && captured0.tabId === tab.id && captured0.rawUrl === tab.url
-        ? captured0
-        : runCapture("auto", tab.id, {}, followUp ? { followUp } : {}),
+    async (tab: TabRef, followUp?: CaptureFollowUp): Promise<CapturedPage | null> => {
+      const active = capturedRef.current ?? captured0
+      return active && active.tabId === tab.id && active.rawUrl === tab.url
+        ? active
+        : runCapture("auto", tab.id, {}, followUp ? { followUp } : {})
+    },
     [captured0, runCapture]
   )
 
@@ -3280,7 +3463,8 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
       setSubmitError(null)
       if (explicitTabId !== undefined) {
         const verified = await resolveToolTarget(explicitTabId)
-        if (!verified || verified.id !== pick.tabId || verified.url !== pick.pageUrl) {
+        if (!verified) return
+        if (verified.id !== pick.tabId || verified.url !== pick.pageUrl) {
           setSubmitError(api.message("toolbarTargetStale"))
           return
         }
@@ -3847,7 +4031,12 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
       if (signal?.aborted) return
       const outcome = await readPage(tab, "page")
       if (signal?.aborted) return
-      if (draftEpochRef.current !== sentDraftEpoch || capturedRef.current !== sentCapture) return
+      if (
+        draftEpochRef.current !== sentDraftEpoch ||
+        !sameCapturedDocument(capturedRef.current, sentCapture)
+      ) {
+        return
+      }
       if (!outcome.ok) throw new Error(outcome.message)
       setExtraPages((current) =>
         current.some((page) => page.tabId === outcome.page.tabId)
@@ -3901,22 +4090,15 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
   const disconnect = useCallback(async () => {
     // Freeze out any in-flight submit/poll/upload synchronously BEFORE async
     // storage/key removal starts so zero further calls or late settlements land.
-    connectionEpochRef.current += 1
+    resetConnectionState()
     disconnectEpochRef.current += 1
     draftEpochRef.current += 1
-    queryEpochRef.current += 1
-    firstPageSeqRef.current += 1
-    loadMoreSeqRef.current += 1
-    confirmedTerminalRef.current.clear()
-    answerMetaRef.current.clear()
-    setLoadingMore(false)
-    setSubmitting(false)
-    setUploadProgress({})
     setSubmitError(null)
     offerCaptureAccess(null)
     setConfirming(null)
     clientRef.current?.invalidate()
     clientRef.current = null
+    capturedRef.current = null
     retainedCaptureRef.current = null
     pendingSubmissionRef.current = null
     setStalled(null)
@@ -3926,14 +4108,6 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     setAttachments([])
     setAnnotating(null)
     setDroppedAttachments(0)
-    setExpanded([])
-    setAnswers({})
-    setFailureCodes({})
-    answerFetchedAtRef.current = {}
-    askedForReasonRef.current.clear()
-    setNextPageToken(undefined)
-    queryRef.current = ""
-    setQuery("")
     releasePicks(picksRef.current)
     setPicks([])
     releaseMeasurements(measurementsRef.current, [])
@@ -3951,7 +4125,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     // unreachable Host must not be able to stop a user forgetting it locally.
     setDisconnected(true)
     setState({ kind: "unpaired" })
-  }, [api, releasePicks, releaseMeasurements, offerCaptureAccess])
+  }, [api, releasePicks, releaseMeasurements, offerCaptureAccess, resetConnectionState])
 
   /**
    * Forget the local conveniences but stay paired.
@@ -4045,27 +4219,46 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
   useEffect(() => {
     toolbarStateRef.current = JSON.parse(toolbarKey) as ToolbarState
   }, [toolbarKey])
-  // Redrawn whenever it changes; a tab that went away takes the toolbar with it.
+  // Redrawn whenever it changes; verify the tab still shows the toolbar's
+  // document first so a redraw never re-injects onto a navigated tab (U10).
   useEffect(() => {
     if (toolbarTab === null) return
-    void api
-      .setPageToolbar(toolbarTab, JSON.parse(toolbarKey) as ToolbarState)
-      .catch(() => setToolbarTab(null))
+    let cancelled = false
+    const tabId = toolbarTab
+    const nextState = JSON.parse(toolbarKey) as ToolbarState
+    void (async () => {
+      const live = await api.tabById(tabId).catch(() => null)
+      if (cancelled || toolbarTabRef.current !== tabId) return
+      const doc = toolbarDocRef.current
+      if (!live || (doc && doc.tabId === tabId && live.url !== doc.url)) {
+        toolbarDocRef.current = null
+        setToolbarTab(null)
+        return
+      }
+      await api.setPageToolbar(tabId, nextState).catch(() => {
+        if (toolbarTabRef.current === tabId) {
+          toolbarDocRef.current = null
+          setToolbarTab(null)
+        }
+      })
+    })()
+    return () => {
+      cancelled = true
+    }
   }, [api, toolbarKey, toolbarTab])
   // A button on the page runs the tool as the panel's own button would.
-  // Text editing must finish before another tool takes over. A pointing
-  // pass ends on a second press, keeping an adjustment's changes.
+  // Verify the clicked toolbar's tab against any active tool/draft BEFORE
+  // stopping or cancelling so Tab A's stale toolbar never cancels Tab B (U10).
   useEffect(() => {
     toolbarActionRef.current = (action, tabId) => {
       void (async () => {
         if (tabId !== toolbarTabRef.current) return
-        if (stoppingTextRef.current) return
-        if (textEditingTabRef.current !== null) {
-          if (!(await stopTextEditing(true))) return
-          if (tabId !== toolbarTabRef.current || action === "text") return
-        }
         if (action === "close") {
-          if (pickingTab !== null) {
+          if (textEditingTabRef.current === tabId) {
+            if (stoppingTextRef.current) return
+            if (!(await stopTextEditing(true))) return
+          }
+          if (pickingTab === tabId) {
             if (pointing === "adjust") finishAdjust()
             else cancelPick()
           }
@@ -4074,7 +4267,26 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
           setToolbarTab(null)
           return
         }
+        // Reject stale toolbar clicks before touching any other tab's active tool.
+        const draft = capturedRef.current
+        if (draft !== null && draft.tabId !== tabId) {
+          setSubmitError(api.message("toolbarTargetStale"))
+          return
+        }
+        if (stoppingTextRef.current) return
+        if (textEditingTabRef.current !== null) {
+          if (textEditingTabRef.current !== tabId) {
+            setSubmitError(api.message("toolbarTargetStale"))
+            return
+          }
+          if (!(await stopTextEditing(true))) return
+          if (tabId !== toolbarTabRef.current || action === "text") return
+        }
         if (pickingTab !== null) {
+          if (pickingTab !== tabId) {
+            setSubmitError(api.message("toolbarTargetStale"))
+            return
+          }
           if (pointing === "adjust") finishAdjust()
           else cancelPick()
           return
@@ -4089,6 +4301,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
           case "adjust": {
             const last = picksRef.current.filter((pick) => pick.tabId === tabId).at(-1)
             if (last) void adjustPick(last.elementId, tabId)
+            else void resolveToolTarget(tabId)
             return
           }
           case "text":
@@ -4137,7 +4350,12 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
         testId="panel-revoked"
         title={api.message("revoked")}
         action={api.message("reconnect")}
-        onAction={() => setState({ kind: "unpaired" })}
+        onAction={() => {
+          resetConnectionState()
+          setStalled(null)
+          setSubmitError(null)
+          setState({ kind: "unpaired" })
+        }}
         onLocalMode={() => void enterLocalMode()}
         localModeLabel={api.message("useLocalMode")}
       />

@@ -29,35 +29,43 @@ export function registerContextMenus(
       }
       const web = ["http://*/*", "https://*/*"]
       type Contexts = NonNullable<chrome.contextMenus.CreateProperties["contexts"]>
-      const menu = (id: string, key: string, contexts: string[], parentId?: string) =>
+      const specs: { id: string; key: string; contexts: string[]; parentId?: string }[] = [
+        { id: CAPTURE_MENU_IDS.selection, key: "contextMenuSelection", contexts: ["selection"] },
+        { id: CAPTURE_MENU_IDS.page, key: "contextMenuPage", contexts: ["page"] },
+        { id: CAPTURE_MENU_IDS.article, key: "contextMenuArticle", contexts: ["page"] },
+        { id: CAPTURE_MENU_IDS.link, key: "contextMenuLink", contexts: ["link"] },
+        { id: CAPTURE_MENU_IDS.image, key: "contextMenuImage", contexts: ["image"] },
+        {
+          id: CAPTURE_MENU_IDS.inspect,
+          key: "contextMenuInspect",
+          contexts: ["page", "link", "image", "selection"],
+        },
+        { id: CAPTURE_MENU_IDS.quick, key: "contextMenuQuick", contexts: ["page", "selection"] },
+        ...QUICK_ACTIONS.map((action) => ({
+          id: quickActionMenuId(action),
+          key: QUICK_ACTION_LABEL_KEYS[action],
+          contexts: ["page", "selection"],
+          parentId: CAPTURE_MENU_IDS.quick,
+        })),
+      ]
+      let remaining = specs.length
+      let failed = false
+      for (const spec of specs) {
         contextMenus.create(
           {
-            id,
-            title: getMessage(key),
-            contexts: contexts as unknown as Contexts,
+            id: spec.id,
+            title: getMessage(spec.key),
+            contexts: spec.contexts as unknown as Contexts,
             documentUrlPatterns: web,
-            ...(parentId ? { parentId } : {}),
+            ...(spec.parentId ? { parentId: spec.parentId } : {}),
           },
           () => {
-            void getLastError()
+            if (getLastError()) failed = true
+            remaining -= 1
+            if (remaining === 0) resolve(!failed)
           }
         )
-      menu(CAPTURE_MENU_IDS.selection, "contextMenuSelection", ["selection"])
-      menu(CAPTURE_MENU_IDS.page, "contextMenuPage", ["page"])
-      menu(CAPTURE_MENU_IDS.article, "contextMenuArticle", ["page"])
-      menu(CAPTURE_MENU_IDS.link, "contextMenuLink", ["link"])
-      menu(CAPTURE_MENU_IDS.image, "contextMenuImage", ["image"])
-      menu(CAPTURE_MENU_IDS.inspect, "contextMenuInspect", ["page", "link", "image", "selection"])
-      menu(CAPTURE_MENU_IDS.quick, "contextMenuQuick", ["page", "selection"])
-      for (const action of QUICK_ACTIONS) {
-        menu(
-          quickActionMenuId(action),
-          QUICK_ACTION_LABEL_KEYS[action],
-          ["page", "selection"],
-          CAPTURE_MENU_IDS.quick
-        )
       }
-      resolve(true)
     })
   })
 }

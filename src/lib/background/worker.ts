@@ -54,6 +54,7 @@ import { SESSION_KEYS, STORAGE_KEYS } from "../browser-api"
 import {
   CAPTURE_HANDOFFS_KEY,
   CAPTURE_REQUEST_KEY,
+  CAPTURE_REQUEST_TTL_MS,
   addCaptureHandoff,
   claimCaptureHandoff,
   parseCaptureHandoffs,
@@ -160,6 +161,7 @@ export function createWorker(deps: WorkerDeps) {
   let refreshAgain = false
   let permissionChanges: Promise<unknown> = Promise.resolve()
   let handoffQueue: Promise<unknown> = Promise.resolve()
+  let handoffPruneTimer: unknown
 
   const serializeHandoffs = <T>(work: () => Promise<T>): Promise<T> => {
     const run = handoffQueue.then(work)
@@ -167,14 +169,35 @@ export function createWorker(deps: WorkerDeps) {
     return run
   }
 
+  function scheduleHandoffPrune(entries: readonly CaptureRequest[]): void {
+    if (handoffPruneTimer !== undefined) {
+      deps.clearTimeout(handoffPruneTimer)
+      handoffPruneTimer = undefined
+    }
+    if (entries.length === 0) return
+    const earliestExpiry = Math.min(
+      ...entries.map((entry) => entry.requestedAt + CAPTURE_REQUEST_TTL_MS)
+    )
+    const delay = Math.max(0, earliestExpiry - deps.now()) + 1
+    handoffPruneTimer = deps.setTimeout(() => {
+      handoffPruneTimer = undefined
+      void pruneCaptureHandoffs()
+    }, delay)
+  }
+
   async function pruneCaptureHandoffs(): Promise<void> {
     await serializeHandoffs(async () => {
       const raw = await deps.session.get<unknown>(CAPTURE_HANDOFFS_KEY).catch(() => null)
-      if (!Array.isArray(raw)) return
+      if (!Array.isArray(raw)) {
+        scheduleHandoffPrune([])
+        return
+      }
       const fresh = parseCaptureHandoffs(raw, deps.now())
-      if (fresh.length === raw.length) return
-      if (fresh.length === 0) await deps.session.remove(CAPTURE_HANDOFFS_KEY)
-      else await deps.session.set(CAPTURE_HANDOFFS_KEY, fresh)
+      if (fresh.length !== raw.length) {
+        if (fresh.length === 0) await deps.session.remove(CAPTURE_HANDOFFS_KEY)
+        else await deps.session.set(CAPTURE_HANDOFFS_KEY, fresh)
+      }
+      scheduleHandoffPrune(fresh)
     }).catch(() => undefined)
   }
 
@@ -240,8 +263,13 @@ export function createWorker(deps: WorkerDeps) {
 
   const socket: SocketClient = createSocketClient({
     issueTicket: async () => {
-      if (!client) throw Object.assign(new Error("not paired"), { code: "not_paired" })
-      return (await client.socketTicket()).ticket
+      const activeClient = client
+      if (!activeClient) throw Object.assign(new Error("not paired"), { code: "not_paired" })
+      return (
+        await boundedHostCall(STATUS_REQUEST_TIMEOUT_MS, (signal) =>
+          activeClient.socketTicket({ signal })
+        )
+      ).ticket
     },
     socketUrl: (ticket) => browserCompanionSocketUrl(pairing?.baseUrl ?? "", ticket),
     createSocket: deps.createSocket,
@@ -621,6 +649,7 @@ export function createWorker(deps: WorkerDeps) {
         }
         const next = addCaptureHandoff(current, enriched, deps.now())
         await deps.session.set(CAPTURE_HANDOFFS_KEY, next)
+        scheduleHandoffPrune(next)
         return true
       })
     },
@@ -643,6 +672,7 @@ export function createWorker(deps: WorkerDeps) {
           if (remaining.length === 0) await deps.session.remove(CAPTURE_HANDOFFS_KEY)
           else await deps.session.set(CAPTURE_HANDOFFS_KEY, remaining)
         }
+        scheduleHandoffPrune(remaining)
         return claimed
       })
     },

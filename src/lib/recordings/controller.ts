@@ -333,6 +333,15 @@ export function createRecordings(deps: RecordingsDeps) {
         const id = (await active())[String(tabId)]
         if (!id) return false
         if (meta?.recordingId && meta.recordingId !== id) return false
+        // Reject delayed steps from an older document generation on this tab (F05).
+        const currentGen = tabGeneration.get(tabId)
+        if (
+          meta?.generation !== undefined &&
+          currentGen !== undefined &&
+          meta.generation < currentGen
+        ) {
+          return false
+        }
         const step = cleanStep(input)
         if (!step) return false
         const recordings = await all()
@@ -358,10 +367,14 @@ export function createRecordings(deps: RecordingsDeps) {
         if (!id) return null
         const recording = (await all()).find((entry) => entry.id === id)
         if (!recording) return null
+        // Share the recording's current tab generation with `askFor` so a
+        // fallback `tabLoaded` after a `document_start` install never invalidates
+        // steps from the already-running recorder on the same recording (F05).
+        const generation = tabGeneration.get(tabId) ?? bumpTabGeneration(tabId)
         return {
           recordingId: id,
           synthetic: recording.byAgent === true,
-          generation: bumpTabGeneration(tabId),
+          generation,
         }
       })
       if (!snapshot) return
@@ -374,7 +387,10 @@ export function createRecordings(deps: RecordingsDeps) {
         .catch(() => false)
       await serialize(async () => {
         const currentId = (await active())[String(tabId)]
-        if (currentId !== snapshot.recordingId) {
+        if (
+          currentId !== snapshot.recordingId ||
+          tabGeneration.get(tabId) !== snapshot.generation
+        ) {
           // Stopped (or replaced by a newer recording) while injection was in
           // flight: tear down the stale recorder if it landed, never touching
           // any newer recording's instance or appending late steps.

@@ -60,5 +60,26 @@ describe("registerContextMenus (D02)", () => {
       )
     ).resolves.toBe(false)
     expect(items.size).toBe(0)
+
+    // Reports false when a `create` callback observes runtime.lastError.
+    runtime.lastError = undefined
+    const failingCreate: ContextMenusLike = {
+      removeAll(callback) {
+        items.clear()
+        callback()
+      },
+      create(props, callback) {
+        if (props.id === "cognia-capture-page") runtime.lastError = { message: "duplicate id" }
+        callback?.()
+        runtime.lastError = undefined
+      },
+    }
+    await expect(
+      registerContextMenus(
+        failingCreate,
+        () => runtime.lastError,
+        (key) => key
+      )
+    ).resolves.toBe(false)
   })
 })
