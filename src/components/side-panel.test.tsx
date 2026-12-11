@@ -3712,7 +3712,14 @@ describe("SidePanel — ADR-0228", () => {
       fireEvent.click(screen.getByTestId("submit"))
       await waitFor(() => expect(state.submitAttempts).toHaveLength(1))
       const stored = state.store.get(STORAGE_KEYS.pendingSubmission) as Record<string, unknown>
-      expect(Object.keys(stored).sort()).toEqual(["digest", "savedAt", "submissionId"])
+      expect(Object.keys(stored).sort()).toEqual([
+        "attemptKey",
+        "digest",
+        "owner",
+        "receipt",
+        "savedAt",
+        "submissionId",
+      ])
       const persisted = JSON.stringify(stored)
       expect(persisted).not.toContain("secret plan")
       expect(persisted).not.toContain("example.com")
@@ -3928,6 +3935,311 @@ describe("SidePanel — ADR-0228", () => {
       fireEvent.click(screen.getByTestId("attach-markup"))
       await waitFor(() => expect(screen.getByTestId("attach-markup")).toBeEnabled())
       expect(screen.queryByTestId("annotate-surface")).toBeNull()
+    })
+  })
+
+  describe("Stage 2 — Send & receipt lifecycle (U02, U03, U11, U06)", () => {
+    it("U02: switching to local mode during pending write issues 0 Host calls and preserves draft", async () => {
+      let releaseWrite!: () => void
+      const writeHeld = new Promise<void>((resolve) => {
+        releaseWrite = resolve
+      })
+      const base = harness({
+        store: new Map([[STORAGE_KEYS.pairing, PAIRING]]) as never,
+      })
+      const origWrite = base.api.write
+      base.api.write = async (key, value) => {
+        if (key === STORAGE_KEYS.pendingSubmission) await writeHeld
+        await origWrite(key, value)
+      }
+      renderPanel(base)
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Keep my draft" } })
+      fireEvent.click(screen.getByTestId("submit"))
+      await waitFor(() => expect(screen.getByTestId("submit")).toBeDisabled())
+
+      // Switch to local mode while pending write is still blocked.
+      fireEvent.click(screen.getByTestId("settings-toggle"))
+      fireEvent.click(await screen.findByRole("button", { name: "useLocalMode" }))
+      await screen.findByTestId("panel-local")
+
+      // Release the blocked pending write: 0 Host submit calls and draft stays intact!
+      releaseWrite()
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      })
+      expect(base.submitAttempts).toHaveLength(0)
+      expect(screen.getByTestId("capture-preview")).toBeInTheDocument()
+      // Reconnect to Host: the unsent instruction must STILL be intact!
+      fireEvent.click(screen.getByRole("button", { name: "connectHost" }))
+      expect(await screen.findByTestId("instruction")).toHaveValue("Keep my draft")
+    })
+
+    it("U02: late submit receipt after switching to local mode does not clear local draft", async () => {
+      let resolveSubmit!: (value: unknown) => void
+      const state = harness({
+        store: new Map([[STORAGE_KEYS.pairing, PAIRING]]) as never,
+      })
+      const baseFactory = clientFactory(state, CAPABILITY)
+      render(
+        <SidePanel
+          api={state.api}
+          now={() => 1_000}
+          makeClient={() =>
+            ({
+              ...baseFactory(),
+              submit: async (request: unknown) => {
+                state.submitAttempts.push(request)
+                return new Promise<unknown>((resolve) => {
+                  resolveSubmit = resolve
+                })
+              },
+            }) as never
+          }
+        />
+      )
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Draft stays" } })
+      fireEvent.click(screen.getByTestId("submit"))
+      await waitFor(() => expect(state.submitAttempts).toHaveLength(1))
+
+      // Switch to local mode while submit is in flight.
+      fireEvent.click(screen.getByTestId("settings-toggle"))
+      fireEvent.click(await screen.findByRole("button", { name: "useLocalMode" }))
+      await screen.findByTestId("panel-local")
+
+      // Late accepted receipt arrives — must NOT clear the local-mode draft.
+      resolveSubmit({
+        submissionId: (state.submitAttempts[0] as { submissionId: string }).submissionId,
+        sessionId: "session-1",
+        acceptedAt: 1,
+        status: "queued",
+        deepLink: "cognia://session/session-1",
+      })
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      })
+      expect(screen.getByTestId("capture-preview")).toBeInTheDocument()
+      fireEvent.click(screen.getByRole("button", { name: "connectHost" }))
+      expect(await screen.findByTestId("instruction")).toHaveValue("Draft stays")
+    })
+
+    it("U03: advances idempotency key after host_unavailable across panel reopen, and reuses redrive key on lost redrive response", async () => {
+      const state = harness({
+        store: new Map([[STORAGE_KEYS.pairing, PAIRING]]) as never,
+        submitStatus: "host_unavailable",
+      })
+      const first = renderPanel(state)
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Go" } })
+      fireEvent.click(screen.getByTestId("submit"))
+      await screen.findByTestId("submit-stalled")
+
+      const subId = (state.submitAttempts[0] as { submissionId: string }).submissionId
+      expect(state.store.get(STORAGE_KEYS.pendingSubmission)).toMatchObject({
+        submissionId: subId,
+        attemptKey: subId,
+        receipt: "host_unavailable",
+      })
+      expect(state.submitOptions[0]).toBeUndefined()
+
+      // Close and reopen SidePanel; redrive attempt's response is lost.
+      first.unmount()
+      state.submitStatus = "queued"
+      state.submitError = new Error("response lost during redrive")
+      const second = renderPanel(state)
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Go" } })
+      fireEvent.click(screen.getByTestId("submit"))
+      await waitFor(() => expect(state.submitAttempts).toHaveLength(2))
+
+      const redriveKey = state.submitOptions[1]?.idempotencyKey
+      expect((state.submitAttempts[1] as { submissionId: string }).submissionId).toBe(subId)
+      expect(redriveKey).toMatch(/^[0-9a-f-]{36}$/)
+      expect(redriveKey).not.toBe(subId)
+      expect(state.store.get(STORAGE_KEYS.pendingSubmission)).toMatchObject({
+        submissionId: subId,
+        attemptKey: redriveKey,
+        receipt: "unknown",
+      })
+
+      // Close and reopen again after lost redrive response: MUST reuse `redriveKey`!
+      second.unmount()
+      state.submitError = undefined
+      renderPanel(state)
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Go" } })
+      fireEvent.click(screen.getByTestId("submit"))
+      await waitFor(() => expect(state.submitAttempts).toHaveLength(3))
+
+      expect((state.submitAttempts[2] as { submissionId: string }).submissionId).toBe(subId)
+      expect(state.submitOptions[2]?.idempotencyKey).toBe(redriveKey)
+      await waitFor(() => expect(state.store.has(STORAGE_KEYS.pendingSubmission)).toBe(false))
+    })
+
+    it("U03: reconciles a legacy pending record via Host status and redrives when stalled", async () => {
+      const state = harness({
+        store: new Map([[STORAGE_KEYS.pairing, PAIRING]]) as never,
+      })
+      // First run with submitError just to get the exact digest for this capture+instruction.
+      state.submitError = new Error("lost")
+      const first = renderPanel(state)
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Go" } })
+      fireEvent.click(screen.getByTestId("submit"))
+      await waitFor(() => expect(state.submitAttempts).toHaveLength(1))
+      const saved = state.store.get(STORAGE_KEYS.pendingSubmission) as {
+        digest: string
+        submissionId: string
+        savedAt: number
+      }
+      first.unmount()
+
+      // Overwrite storage with a legacy 3-field record (no attemptKey, no receipt).
+      state.store.set(STORAGE_KEYS.pendingSubmission, {
+        digest: saved.digest,
+        submissionId: saved.submissionId,
+        savedAt: saved.savedAt,
+      })
+      state.submitError = undefined
+      state.submitStatus = "queued"
+      const baseFactory = clientFactory(state, CAPABILITY)
+      render(
+        <SidePanel
+          api={state.api}
+          now={() => 1_000}
+          makeClient={() =>
+            ({
+              ...baseFactory(),
+              get: async (id: string) => ({
+                submissionId: id,
+                sessionId: "session-1",
+                status: "host_unavailable" as const,
+                updatedAt: 2,
+                deepLink: "cognia://session/session-1",
+              }),
+            }) as never
+          }
+        />
+      )
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Go" } })
+      fireEvent.click(screen.getByTestId("submit"))
+      await waitFor(() => expect(state.submitAttempts).toHaveLength(2))
+      expect((state.submitAttempts[1] as { submissionId: string }).submissionId).toBe(
+        saved.submissionId
+      )
+      expect(state.submitOptions[1]?.idempotencyKey).toMatch(/^[0-9a-f-]{36}$/)
+      expect(state.submitOptions[1]?.idempotencyKey).not.toBe(saved.submissionId)
+    })
+
+    it("U11: settles cleanly when Host accepts even if pending cleanup throws, and retries cleanup on reopen without duplicating", async () => {
+      let failRemove = true
+      const state = harness({
+        store: new Map([[STORAGE_KEYS.pairing, PAIRING]]) as never,
+      })
+      const origRemove = state.api.remove
+      state.api.remove = async (keys) => {
+        if (failRemove && keys.includes(STORAGE_KEYS.pendingSubmission)) {
+          throw new Error("storage_remove_failed")
+        }
+        await origRemove(keys)
+      }
+      const first = renderPanel(state)
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Go" } })
+      fireEvent.click(screen.getByTestId("submit"))
+
+      // Host accepted: draft clears and NO send error is shown despite remove failure!
+      await waitFor(() => expect(screen.queryByTestId("capture-preview")).toBeNull())
+      expect(screen.queryByTestId("submit-error")).toBeNull()
+      expect(state.submitAttempts).toHaveLength(1)
+      expect(state.store.get(STORAGE_KEYS.pendingSubmission)).toMatchObject({
+        receipt: "accepted",
+      })
+
+      // Storage recovers and panel reopens: accepted pending record is cleaned up cleanly.
+      failRemove = false
+      first.unmount()
+      renderPanel(state)
+      await waitFor(() => expect(state.store.has(STORAGE_KEYS.pendingSubmission)).toBe(false))
+      expect(state.submitAttempts).toHaveLength(1)
+    })
+
+    it("U02: explicit disconnect during pending write issues 0 Host calls and does not settle or re-write pending", async () => {
+      let releaseWrite!: () => void
+      const writeHeld = new Promise<void>((resolve) => {
+        releaseWrite = resolve
+      })
+      const base = harness({
+        store: new Map([[STORAGE_KEYS.pairing, PAIRING]]) as never,
+      })
+      const origWrite = base.api.write
+      base.api.write = async (key, value) => {
+        if (key === STORAGE_KEYS.pendingSubmission) await writeHeld
+        await origWrite(key, value)
+      }
+      renderPanel(base)
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Do not settle" } })
+      fireEvent.click(screen.getByTestId("submit"))
+      await waitFor(() => expect(screen.getByTestId("submit")).toBeDisabled())
+
+      fireEvent.click(screen.getByTestId("settings-toggle"))
+      fireEvent.click(await screen.findByTestId("disconnect"))
+      fireEvent.click(await screen.findByTestId("confirm-disconnect-confirm"))
+      await screen.findByText("pairTitle")
+
+      releaseWrite()
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      })
+      expect(base.submitAttempts).toHaveLength(0)
+      expect(base.store.has(STORAGE_KEYS.pendingSubmission)).toBe(false)
+    })
+
+    it("U06: recovers from permission API rejection during pairing without getting stuck busy", async () => {
+      const state = harness()
+      state.api.hasLoopbackPermission = async () => false
+      state.api.requestLoopbackPermission = async () => {
+        throw new Error("permission_api_boom")
+      }
+      renderPanel(state)
+      fireEvent.change(await screen.findByLabelText("pairPlaceholder"), {
+        target: { value: "cgnb1|somecode" },
+      })
+      fireEvent.click(screen.getByRole("button", { name: "pairGrant" }))
+      expect(await screen.findByTestId("pair-failure")).toHaveTextContent("pairPermissionFailed")
+      expect(screen.getByRole("button", { name: "pairGrant" })).toBeEnabled()
+    })
+
+    it("U06: exits submitting busy state and sends 0 Host requests if pending submission write fails", async () => {
+      const state = harness({
+        store: new Map([[STORAGE_KEYS.pairing, PAIRING]]) as never,
+      })
+      const origWrite = state.api.write
+      state.api.write = async (key, value) => {
+        if (key === STORAGE_KEYS.pendingSubmission) throw new Error("quota_exceeded")
+        await origWrite(key, value)
+      }
+      renderPanel(state)
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Go" } })
+      fireEvent.click(screen.getByTestId("submit"))
+
+      expect(await screen.findByTestId("submit-error")).toHaveTextContent("submitPrepareFailed")
+      expect(screen.getByTestId("submit")).toBeEnabled()
+      expect(state.submitAttempts).toHaveLength(0)
     })
   })
 })

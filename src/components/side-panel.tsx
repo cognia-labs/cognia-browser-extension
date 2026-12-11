@@ -136,7 +136,10 @@ import {
 import { evidenceBundle } from "@ext/src/lib/panel/evidence-bundle"
 import { quickActionInstruction } from "@ext/src/lib/panel/quick-actions"
 import {
+  isPendingForOwner,
+  pairingOwnerOf,
   parsePendingSubmission,
+  serializePendingSubmission,
   submissionDigest,
   type PendingSubmission,
 } from "@ext/src/lib/panel/submission-identity"
@@ -157,6 +160,7 @@ import {
   pairWithHost,
   restoreSigner,
   type HostClient,
+  type PairOutcome,
   type PairingRecord,
 } from "@ext/src/lib/client"
 import {
@@ -407,6 +411,14 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
   const readingMocksRef = useRef(false)
   const startPickRef = useRef<((tabId?: number) => Promise<void>) | null>(null)
   const clientRef = useRef<HostClient | null>(null)
+  /** Bumped on every disconnect, local-mode switch, pairing, or client replacement. */
+  const connectionEpochRef = useRef(0)
+  /** Bumped on explicit disconnect so in-flight writes know the pairing was wiped. */
+  const disconnectEpochRef = useRef(0)
+  /** Bumped when a disconnect clears the draft so late receipts never touch a new one. */
+  const draftEpochRef = useRef(0)
+  /** Registered pairing awaiting local storage save retry after a write failure (U06). */
+  const [unsavedPairing, setUnsavedPairing] = useState<PairingRecord | null>(null)
   const retainedCaptureRef = useRef<CapturedPage | null>(null)
   /** Bumped by every capture and clear: a capture lands only if still the newest. */
   const captureSeqRef = useRef(0)
@@ -422,6 +434,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
   const pollNotBeforeRef = useRef(0)
   const draftRestoredRef = useRef(false)
   const pendingSubmissionRef = useRef<PendingSubmission | null>(null)
+  const pendingLoadRef = useRef<Promise<void>>(Promise.resolve())
   // Ids already asked about, so an answered row is not re-fetched every poll —
   // held in a ref rather than derived from `failureCodes` so this effect does
   // not depend on the state it writes.
@@ -570,19 +583,17 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
   )
 
   useEffect(() => {
-    void api.hasLoopbackPermission().then(setHasPermission)
+    void api
+      .hasLoopbackPermission()
+      .then(setHasPermission)
+      .catch(() => setHasPermission(false))
   }, [api])
 
-  // Recover a submission whose response never arrived.
-  //
-  // This used to live only in the ref, which dies with the panel — so the one
-  // case it existed for (the panel closing mid-submit) was exactly the case it
-  // could not cover, and reopening minted a fresh id for the same capture. The
-  // record is not content: a UUID, a digest of the request and when it was
-  // written. A record in any other shape — the earlier one kept the
-  // instruction, title and address in plain text — or past its age is removed.
+  // Recover a submission whose response never arrived, or whose accepted
+  // cleanup failed earlier. Awaited inside `onSubmit` so a fast Send never
+  // races the initial storage read.
   useEffect(() => {
-    void api
+    const load = api
       .read<unknown>(STORAGE_KEYS.pendingSubmission)
       .then((stored) => {
         if (stored === null || stored === undefined) return
@@ -591,7 +602,33 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
         else void api.remove([STORAGE_KEYS.pendingSubmission]).catch(() => undefined)
       })
       .catch(() => undefined)
+    pendingLoadRef.current = load
   }, [api, now])
+
+  /**
+   * Remove a Host-accepted pending submission record independently of settling
+   * the UI. A storage failure never flips completion into a send failure; the
+   * body-less `accepted` record stays available for retry cleanup and
+   * same-connection reconciliation without minting a duplicate submission id.
+   */
+  const clearPendingSubmission = useCallback(
+    async (accepted: PendingSubmission) => {
+      try {
+        await api.remove([STORAGE_KEYS.pendingSubmission])
+        if (pendingSubmissionRef.current?.submissionId === accepted.submissionId) {
+          pendingSubmissionRef.current = null
+        }
+        return
+      } catch {
+        // Storage cleanup failed: try persisting the `accepted` receipt marker
+        // best-effort so reopening the panel still knows not to duplicate it.
+      }
+      await api
+        .write(STORAGE_KEYS.pendingSubmission, serializePendingSubmission(accepted))
+        .catch(() => undefined)
+    },
+    [api]
+  )
 
   /** Forget a lost response's id: what it was for is no longer on screen. */
   const forgetPendingSubmission = useCallback(() => {
@@ -629,6 +666,8 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     }
     try {
       if ((await api.read<unknown>(STORAGE_KEYS.localMode)) === true) {
+        if (clientRef.current !== null) connectionEpochRef.current += 1
+        clientRef.current?.invalidate()
         clientRef.current = null
         return { state: { kind: "local", captured: null }, override }
       }
@@ -652,6 +691,8 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     }
     const { pairing, signer } = connection
     const client = makeClient({ pairing, signer })
+    connectionEpochRef.current += 1
+    clientRef.current?.invalidate()
     clientRef.current = client
     try {
       let capability = await client.capability(preferredModeFor(override, undefined, prefersDark()))
@@ -719,6 +760,9 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
   }, [resolveConnection])
 
   const enterLocalMode = useCallback(async () => {
+    connectionEpochRef.current += 1
+    setSubmitting(false)
+    setUploadProgress({})
     offerCaptureAccess(null)
     clientRef.current?.invalidate()
     clientRef.current = null
@@ -736,6 +780,9 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
   }, [api, updatePreferences, offerCaptureAccess, setView])
 
   const connectHost = useCallback(async () => {
+    connectionEpochRef.current += 1
+    setSubmitting(false)
+    setUploadProgress({})
     offerCaptureAccess(null)
     try {
       await api.remove([STORAGE_KEYS.localMode])
@@ -1423,27 +1470,64 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     [api, refreshRecent]
   )
 
+  const finalizePairing = useCallback(
+    async (pairing: PairingRecord) => {
+      setState({ kind: "pairing" })
+      try {
+        await api.write(STORAGE_KEYS.pairing, pairing)
+        await api.remove([STORAGE_KEYS.localMode])
+        setUnsavedPairing(null)
+        await connect()
+      } catch {
+        setUnsavedPairing(pairing)
+        setState({ kind: "unpaired", failure: { code: "save_failed" } })
+      }
+    },
+    [api, connect]
+  )
+
   const onPair = useCallback(
     async (code: string) => {
+      connectionEpochRef.current += 1
+      setSubmitting(false)
+      setUploadProgress({})
       setDisconnected(false)
       setLocalCleared(false)
+      setUnsavedPairing(null)
       setState({ kind: "pairing" })
-      const granted = (await api.hasLoopbackPermission()) || (await api.requestLoopbackPermission())
-      const outcome = await pairWithHost({
-        code,
-        extensionOrigin: api.extensionOrigin(),
-        hasPermission: granted,
-        displayName: navigator.userAgent.includes("Edg/") ? "Edge" : "Chrome",
-      })
+      let granted = false
+      try {
+        granted = (await api.hasLoopbackPermission()) || (await api.requestLoopbackPermission())
+        if (granted) setHasPermission(true)
+      } catch {
+        setState({ kind: "unpaired", failure: { code: "permission_failed" } })
+        return
+      }
+      let outcome: PairOutcome
+      try {
+        outcome = await pairWithHost({
+          code,
+          extensionOrigin: api.extensionOrigin(),
+          hasPermission: granted,
+          displayName: navigator.userAgent.includes("Edg/") ? "Edge" : "Chrome",
+        })
+      } catch (error) {
+        setState({
+          kind: "unpaired",
+          failure: {
+            code: "rejected",
+            message: error instanceof Error ? error.message : String(error),
+          },
+        })
+        return
+      }
       if (!outcome.ok) {
         setState({ kind: "unpaired", failure: outcome.failure })
         return
       }
-      await api.write(STORAGE_KEYS.pairing, outcome.pairing)
-      await api.remove([STORAGE_KEYS.localMode])
-      await connect()
+      await finalizePairing(outcome.pairing)
     },
-    [api, connect]
+    [api, finalizePairing]
   )
 
   const onSubmit = useCallback(async () => {
@@ -1453,6 +1537,16 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     // the report yet. The send button says so; this covers every other way
     // in — the keyboard shortcut, Try again.
     if (annotating !== null || annotateBusy) return
+    const sentClient = clientRef.current
+    if (!sentClient) return
+    const sentEpoch = connectionEpochRef.current
+    const sentDisconnectEpoch = disconnectEpochRef.current
+    const sentDraftEpoch = draftEpochRef.current
+    const sentOwner = pairingOwnerOf(state.pairing)
+    const isConnectionCurrent = () =>
+      connectionEpochRef.current === sentEpoch && clientRef.current === sentClient
+    const isDraftCurrent = () => isConnectionCurrent() && draftEpochRef.current === sentDraftEpoch
+
     const features = state.capability.features ?? []
     const limits = resolveBrowserContextLimits(state.capability.limits)
     // How often each simulated response matched, as of sending: the page
@@ -1466,6 +1560,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
       readingMocksRef.current = true
       try {
         sentMocks = { ...mocks, hits: await api.setRequestMocks(mocks.tabId, null) }
+        if (!isDraftCurrent()) return
         setMocks(sentMocks)
       } catch {
         // Unreachable now; the counts read last stand.
@@ -1473,6 +1568,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
         readingMocksRef.current = false
       }
     }
+    if (!isDraftCurrent()) return
     // The picks and the report ride in the page's selection, exactly as the
     // preview counted them.
     // What this press sends, kept to settle exactly that once the Host has it:
@@ -1537,175 +1633,248 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     const templateInstruction = chosen?.label.trim() || chosenTarget || "template"
     setSubmitting(true)
     setSubmitError(null)
-    const draft = {
-      workspaceId,
-      ...(chosenTarget ? { targetId: chosenTarget } : {}),
-      // Only the values the chosen target actually declares. Sending the whole
-      // map would carry a previous target's answers along, and the Host drops
-      // them anyway — this keeps the request describing what was on screen.
-      ...(declaredParams.length > 0
-        ? {
-            targetParams: Object.fromEntries(
-              declaredParams.flatMap((param) => {
-                const value = targetParams[param.id]
-                return value ? [[param.id, value]] : []
-              })
-            ),
-          }
-        : {}),
-      // A template supplies the instruction on the Host; the field is not shown
-      // for one, so sending its stale contents would be sending something the
-      // user is not looking at.
-      instruction: declaredTemplate ? templateInstruction : instruction.trim(),
-      // An edited title is the person's name for the task; an untouched one
-      // is the page's, which the Host already has.
-      ...(captured.originalTitle !== undefined &&
-      captured.title.trim() &&
-      captured.title !== captured.originalTitle
-        ? { suggestedTitle: captured.title.trim() }
-        : {}),
-      context: primaryContext,
-      ...(extraContexts.length > 0 ? { additionalContexts: extraContexts } : {}),
-      // A conversation that may act in this browser starts from the tab the
-      // capture came from (ADR-0228 §6).
-      ...(chosen?.kind === "browser-agent" ? { browserAgent: { tabId: captured.tabId } } : {}),
-    }
-    // Same request, same id; any change to what is sent, a new one. Decided by
-    // a digest of the request body and every attachment's bytes — an edit that
-    // keeps the length, `Alpha` to `Bravo`, is a different request — and only
-    // the digest is kept, never the text it was taken of
-    // (`lib/panel/submission-identity.ts`). The mode and the destination are
-    // in the body, so a retry to another target is a new submission too.
-    const digest = await submissionDigest(
-      { ...draft, mode },
-      sendsAttachments ? attachments : []
-    ).catch(() => null)
-    const pending = pendingSubmissionRef.current
-    const reuse = digest !== null && pending?.digest === digest
-    const submissionId = reuse ? pending.submissionId : crypto.randomUUID()
-    // Re-driving a stalled submission. Same submission id, so the Host finds
-    // its own row and finishes it in the conversation it already created — but
-    // a FRESH idempotency key, because the Host's operation ledger holds a
-    // final receipt for the old one and would only replay "the runtime is not
-    // there" back at us. The lost-response retry above is the opposite case:
-    // no answer ever arrived, so the old key is exactly what should replay.
-    const redrive = reuse && stalled?.submissionId === submissionId
-    if (digest !== null) {
-      const record: PendingSubmission = { digest, submissionId, savedAt: now() }
-      pendingSubmissionRef.current = record
-      await api.write(STORAGE_KEYS.pendingSubmission, record)
-    } else {
-      forgetPendingSubmission()
-    }
     try {
-      // Staged first, under this submission id: the Host binds them to the
-      // conversation only when the submission lands, and an upload that fails
-      // leaves the whole capture on screen to try again.
+      const draft = {
+        workspaceId,
+        ...(chosenTarget ? { targetId: chosenTarget } : {}),
+        ...(declaredParams.length > 0
+          ? {
+              targetParams: Object.fromEntries(
+                declaredParams.flatMap((param) => {
+                  const value = targetParams[param.id]
+                  return value ? [[param.id, value]] : []
+                })
+              ),
+            }
+          : {}),
+        instruction: declaredTemplate ? templateInstruction : instruction.trim(),
+        ...(captured.originalTitle !== undefined &&
+        captured.title.trim() &&
+        captured.title !== captured.originalTitle
+          ? { suggestedTitle: captured.title.trim() }
+          : {}),
+        context: primaryContext,
+        ...(extraContexts.length > 0 ? { additionalContexts: extraContexts } : {}),
+        ...(chosen?.kind === "browser-agent" ? { browserAgent: { tabId: captured.tabId } } : {}),
+      }
+
+      const settleAccepted = async (acceptedRecord: PendingSubmission) => {
+        if (!isConnectionCurrent()) return
+        setStalled(null)
+        setSubmitError(null)
+        // Host receipt is the source of truth: settle UI first, then retry
+        // pending-record cleanup independently so a storage failure never
+        // reverses completion or mints a duplicate submission id.
+        const accepted: PendingSubmission = {
+          digest: acceptedRecord.digest,
+          submissionId: acceptedRecord.submissionId,
+          attemptKey: acceptedRecord.attemptKey,
+          receipt: "accepted",
+          owner: sentOwner,
+          savedAt: now(),
+        }
+        pendingSubmissionRef.current = accepted
+        if (draftEpochRef.current === sentDraftEpoch) {
+          const settled = capturedRef.current === sentCapture
+          const sentIds = new Set(sentAttachments.map((attachment) => attachment.id))
+          const pickKey = (pick: Pick<PickedElement, "tabId" | "elementId">) =>
+            `${pick.tabId}:${pick.elementId}`
+          const sentPickKeys = new Set(sentPicks.map(pickKey))
+          const sentMeasureIds = new Set(sentMeasurements.map((entry) => entry.id))
+          setInstruction((current) => (current === sentInstruction ? "" : current))
+          setExtraPages((current) => current.filter((page) => !sentExtraPages.includes(page)))
+          setAttachments((current) => current.filter((attachment) => !sentIds.has(attachment.id)))
+          setAnnotating((current) => (current && sentIds.has(current.id) ? null : current))
+          if (settled) setDroppedAttachments(0)
+          const releasedPicks = picksRef.current.filter((pick) => sentPickKeys.has(pickKey(pick)))
+          releasePicks(releasedPicks)
+          setPicks((current) => current.filter((pick) => !sentPickKeys.has(pickKey(pick))))
+          setDetachedPicks((current) =>
+            current.filter((id) => !releasedPicks.some((pick) => pick.elementId === id))
+          )
+          const releasedMeasures = measurementsRef.current.filter((entry) =>
+            sentMeasureIds.has(entry.id)
+          )
+          releaseMeasurements(releasedMeasures, [])
+          setMeasurements((current) => current.filter((entry) => !sentMeasureIds.has(entry.id)))
+          setDetachedMeasures((current) => current.filter((id) => !sentMeasureIds.has(id)))
+          setTextChanges((current) => (current === sentTextChanges ? null : current))
+          setDevReport((current) => (current === sentDevReport ? null : current))
+          setInsights((current) => {
+            const next = { ...current }
+            for (const kind of Object.keys(next) as InsightKind[])
+              if (next[kind] !== null && next[kind] === sentInsights[kind])
+                (next as Record<InsightKind, unknown>)[kind] = null
+            return next
+          })
+          setDesignDiff((current) => (current === sentDesignDiff ? null : current))
+          if (settled) void api.removeSession([SESSION_KEYS.draft]).catch(() => undefined)
+          setState((current) =>
+            current.kind === "ready" && current.captured === sentCapture
+              ? { ...current, captured: null }
+              : current
+          )
+        }
+        portRef.current?.post({ kind: "refresh-status" })
+        void api.write(STORAGE_KEYS.lastWorkspaceId, workspaceId).catch(() => undefined)
+        await clearPendingSubmission(accepted)
+        if (!isConnectionCurrent()) return
+        const [page, capability] = await Promise.all([
+          listFirstPage().catch(() => undefined),
+          sentClient.capability(preferredModeRef.current).catch(() => undefined),
+        ])
+        if (!isConnectionCurrent()) return
+        setState((current) =>
+          current.kind === "ready"
+            ? {
+                ...current,
+                ...(page ? { recent: page.items } : {}),
+                ...(capability && isCompatible(capability) ? { capability } : {}),
+              }
+            : current
+        )
+      }
+
+      // Wait for any initial pendingSubmission storage read so a quick retry
+      // never mints a duplicate submission id.
+      await pendingLoadRef.current
+      if (!isConnectionCurrent()) return
+
+      const digest = await submissionDigest(
+        { ...draft, mode },
+        sendsAttachments ? attachments : []
+      ).catch(() => null)
+      if (!isConnectionCurrent()) return
+      if (digest === null) {
+        setSubmitError(api.message("submitPrepareFailed"))
+        return
+      }
+
+      const pending = pendingSubmissionRef.current
+      const reuse =
+        pending !== null && pending.digest === digest && isPendingForOwner(pending, sentOwner)
+      const submissionId = reuse ? pending.submissionId : crypto.randomUUID()
+      let attemptKey = reuse ? pending.attemptKey : submissionId
+      let redrive =
+        reuse && (pending.receipt === "host_unavailable" || stalled?.submissionId === submissionId)
+
+      // Legacy records lacked `attemptKey`/`receipt`: reconcile against Host
+      // status once before choosing between replay, redrive, or settling.
+      if (reuse && pending.legacy) {
+        const remote = await sentClient.get(submissionId).catch(() => null)
+        if (!isConnectionCurrent()) return
+        if (remote?.status === "host_unavailable") {
+          redrive = true
+        } else if (remote && remote.status !== "failed") {
+          await settleAccepted(pending)
+          return
+        }
+      }
+
+      if (reuse && pending.receipt === "accepted") {
+        await settleAccepted(pending)
+        return
+      }
+
+      if (redrive) {
+        attemptKey = crypto.randomUUID()
+      }
+
+      const record: PendingSubmission = {
+        digest,
+        submissionId,
+        attemptKey,
+        receipt: "unknown",
+        owner: sentOwner,
+        savedAt: now(),
+      }
+      try {
+        await api.write(STORAGE_KEYS.pendingSubmission, serializePendingSubmission(record))
+      } catch {
+        if (!isConnectionCurrent()) return
+        setSubmitError(api.message("submitPrepareFailed"))
+        return
+      }
+      if (!isConnectionCurrent()) {
+        if (disconnectEpochRef.current !== sentDisconnectEpoch) {
+          void api.remove([STORAGE_KEYS.pendingSubmission]).catch(() => undefined)
+        }
+        return
+      }
+      pendingSubmissionRef.current = record
+
       const attachmentRefs: BrowserAttachmentRefV1[] = []
-      if (sendsAttachments && clientRef.current) {
-        const client = clientRef.current
+      if (sendsAttachments) {
         setUploadProgress(Object.fromEntries(attachments.map((attachment) => [attachment.id, 0])))
         try {
           for (const attachment of attachments) {
+            if (!isConnectionCurrent()) return
             attachmentRefs.push(
-              await uploadAttachment(client, submissionId, attachment, {
+              await uploadAttachment(sentClient, submissionId, attachment, {
                 maxBytes: limits.attachmentBytes,
-                onProgress: (sent, total) =>
+                onProgress: (sent, total) => {
+                  if (!isConnectionCurrent()) return
                   setUploadProgress((current) => ({
                     ...current,
                     [attachment.id]: total > 0 ? sent / total : 1,
-                  })),
+                  }))
+                },
               })
             )
+            if (!isConnectionCurrent()) return
           }
         } finally {
           setUploadProgress({})
         }
       }
-      const response = await clientRef.current?.submit(
+      if (!isConnectionCurrent()) return
+
+      const response = await sentClient.submit(
         {
           submissionId,
           ...draft,
           ...(attachmentRefs.length > 0 ? { attachments: attachmentRefs } : {}),
         },
-        redrive ? { idempotencyKey: crypto.randomUUID() } : undefined
+        attemptKey !== submissionId ? { idempotencyKey: attemptKey } : undefined
       )
-      if (response?.status === "host_unavailable") {
-        // Accepted, recorded, and not started. Everything the user reviewed
-        // stays on screen and the id stays pending, so "try again" is the same
-        // submission rather than a second task beside an empty one.
+      if (!isConnectionCurrent()) {
+        // Switched to local mode (same pairing, not disconnected) while the
+        // request was in flight: record explicit receipt status without
+        // clearing the local-mode draft.
+        if (
+          disconnectEpochRef.current === sentDisconnectEpoch &&
+          pendingSubmissionRef.current?.submissionId === submissionId
+        ) {
+          const updated: PendingSubmission = {
+            ...record,
+            receipt: response.status === "host_unavailable" ? "host_unavailable" : "accepted",
+            savedAt: now(),
+          }
+          pendingSubmissionRef.current = updated
+          void api
+            .write(STORAGE_KEYS.pendingSubmission, serializePendingSubmission(updated))
+            .catch(() => undefined)
+        }
+        return
+      }
+      if (response.status === "host_unavailable") {
+        const stalledRecord: PendingSubmission = {
+          ...record,
+          receipt: "host_unavailable",
+          savedAt: now(),
+        }
+        pendingSubmissionRef.current = stalledRecord
+        await api
+          .write(STORAGE_KEYS.pendingSubmission, serializePendingSubmission(stalledRecord))
+          .catch(() => undefined)
+        if (!isConnectionCurrent()) return
         setStalled({ submissionId })
         await refreshRecent()
         return
       }
-      setStalled(null)
-      pendingSubmissionRef.current = null
-      await api.remove([STORAGE_KEYS.pendingSubmission])
-      void api.write(STORAGE_KEYS.lastWorkspaceId, workspaceId)
-      // Sent: the request now lives in the conversation. What it carried
-      // leaves the panel — and only that. The answer can arrive after the
-      // person captured another page, typed a new ask or attached something
-      // new; those are the next submission's, so each piece is settled
-      // against what this one sent rather than cleared wholesale.
-      const settled = capturedRef.current === sentCapture
-      const sentIds = new Set(sentAttachments.map((attachment) => attachment.id))
-      const pickKey = (pick: Pick<PickedElement, "tabId" | "elementId">) =>
-        `${pick.tabId}:${pick.elementId}`
-      const sentPickKeys = new Set(sentPicks.map(pickKey))
-      const sentMeasureIds = new Set(sentMeasurements.map((entry) => entry.id))
-      setInstruction((current) => (current === sentInstruction ? "" : current))
-      setExtraPages((current) => current.filter((page) => !sentExtraPages.includes(page)))
-      setAttachments((current) => current.filter((attachment) => !sentIds.has(attachment.id)))
-      setAnnotating((current) => (current && sentIds.has(current.id) ? null : current))
-      if (settled) setDroppedAttachments(0)
-      // The page goes back to what its source says until the agent changes that.
-      const releasedPicks = picksRef.current.filter((pick) => sentPickKeys.has(pickKey(pick)))
-      releasePicks(releasedPicks)
-      setPicks((current) => current.filter((pick) => !sentPickKeys.has(pickKey(pick))))
-      setDetachedPicks((current) =>
-        current.filter((id) => !releasedPicks.some((pick) => pick.elementId === id))
-      )
-      const releasedMeasures = measurementsRef.current.filter((entry) =>
-        sentMeasureIds.has(entry.id)
-      )
-      releaseMeasurements(releasedMeasures, [])
-      setMeasurements((current) => current.filter((entry) => !sentMeasureIds.has(entry.id)))
-      setDetachedMeasures((current) => current.filter((id) => !sentMeasureIds.has(id)))
-      setTextChanges((current) => (current === sentTextChanges ? null : current))
-      setDevReport((current) => (current === sentDevReport ? null : current))
-      setInsights((current) => {
-        const next = { ...current }
-        for (const kind of Object.keys(next) as InsightKind[])
-          if (next[kind] !== null && next[kind] === sentInsights[kind])
-            (next as Record<InsightKind, unknown>)[kind] = null
-        return next
-      })
-      setDesignDiff((current) => (current === sentDesignDiff ? null : current))
-      if (settled) void api.removeSession([SESSION_KEYS.draft]).catch(() => undefined)
-      portRef.current?.post({ kind: "refresh-status" })
-      setState((current) =>
-        current.kind === "ready" && current.captured === sentCapture
-          ? { ...current, captured: null }
-          : current
-      )
-      // Both, because a submission changes both: the recent list gains a row,
-      // and the target catalogue gains the conversation it just started. The
-      // catalogue is only re-read here and on connect — it is a small list that
-      // changes when the user does something, not on its own.
-      const [page, capability] = await Promise.all([
-        listFirstPage().catch(() => undefined),
-        clientRef.current?.capability(preferredModeRef.current).catch(() => undefined),
-      ])
-      setState((current) =>
-        current.kind === "ready"
-          ? {
-              ...current,
-              ...(page ? { recent: page.items } : {}),
-              ...(capability && isCompatible(capability) ? { capability } : {}),
-            }
-          : current
-      )
+      await settleAccepted(record)
     } catch (error) {
+      if (!isConnectionCurrent()) return
       if (error instanceof AttachmentUploadError) {
         setSubmitError(api.message("attachUploadFailed", [error.message]))
         return
@@ -1718,13 +1887,11 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
           api.message
         )
       )
-      // The panel offered something the Host no longer has. Re-reading the
-      // catalogue lets the workspace and target controls re-derive from what
-      // is actually there, instead of inviting the same refusal again.
       if (typeof code === "string" && STALE_CATALOGUE_CODES.includes(code)) {
-        const capability = await clientRef.current
-          ?.capability(preferredModeRef.current)
+        const capability = await sentClient
+          .capability(preferredModeRef.current)
           .catch(() => undefined)
+        if (!isConnectionCurrent()) return
         if (capability && isCompatible(capability)) {
           setState((current) => (current.kind === "ready" ? { ...current, capability } : current))
           if (!capability.workspaces.some((workspace) => workspace.id === workspaceId)) {
@@ -1738,17 +1905,19 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
         }
       }
     } finally {
-      setSubmitting(false)
+      if (connectionEpochRef.current === sentEpoch) {
+        setSubmitting(false)
+      }
     }
   }, [
     annotateBusy,
     annotating,
     api,
     attachments,
+    clearPendingSubmission,
     compareIncluded,
     devReport,
     extraPages,
-    forgetPendingSubmission,
     includeFullUrl,
     insights,
     instruction,
@@ -1769,6 +1938,35 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     targetParams,
     workspaceId,
   ])
+
+  // Reconcile any leftover pending submission on reconnect: retry failed
+  // cleanup for accepted records without touching an updated draft, or upgrade
+  // a stalled record visible in `recent`.
+  useEffect(() => {
+    if (state.kind !== "ready") return
+    const owner = pairingOwnerOf(state.pairing)
+    void pendingLoadRef.current.then(() => {
+      const pending = pendingSubmissionRef.current
+      if (!pending || !isPendingForOwner(pending, owner)) return
+      if (pending.receipt === "accepted") {
+        void clearPendingSubmission(pending)
+        return
+      }
+      const match = state.recent.find((entry) => entry.submissionId === pending.submissionId)
+      if (!match) return
+      if (match.status === "host_unavailable" && pending.receipt !== "host_unavailable") {
+        const next: PendingSubmission = { ...pending, receipt: "host_unavailable", owner }
+        pendingSubmissionRef.current = next
+        void api
+          .write(STORAGE_KEYS.pendingSubmission, serializePendingSubmission(next))
+          .catch(() => undefined)
+      } else if (match.status !== "host_unavailable" && match.status !== "failed") {
+        const accepted: PendingSubmission = { ...pending, receipt: "accepted", owner }
+        pendingSubmissionRef.current = accepted
+        if (!capturedRef.current) void clearPendingSubmission(accepted)
+      }
+    })
+  }, [api, clearPendingSubmission, state])
 
   // Restore the unsent draft once, when the panel first connects (ADR-0228 §8).
   const captured0 = ready ? state.captured : null
@@ -3139,15 +3337,35 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
    * an orphaned key that nothing can ever use or delete.
    */
   const disconnect = useCallback(async () => {
+    // Freeze out any in-flight submit/poll/upload synchronously BEFORE async
+    // storage/key removal starts so zero further calls or late settlements land.
+    connectionEpochRef.current += 1
+    disconnectEpochRef.current += 1
+    draftEpochRef.current += 1
+    setSubmitting(false)
+    setUploadProgress({})
+    setSubmitError(null)
     offerCaptureAccess(null)
     setConfirming(null)
-    await clearDeviceKey()
-    await api.remove(Object.values(STORAGE_KEYS))
-    await api.removeSession(Object.values(SESSION_KEYS)).catch(() => undefined)
+    clientRef.current?.invalidate()
     clientRef.current = null
     retainedCaptureRef.current = null
     pendingSubmissionRef.current = null
     setStalled(null)
+    setUnsavedPairing(null)
+    setInstruction("")
+    setExtraPages([])
+    setAttachments([])
+    setAnnotating(null)
+    setDroppedAttachments(0)
+    setExpanded([])
+    setAnswers({})
+    setFailureCodes({})
+    answerFetchedAtRef.current = {}
+    askedForReasonRef.current.clear()
+    setNextPageToken(undefined)
+    queryRef.current = ""
+    setQuery("")
     releasePicks(picksRef.current)
     setPicks([])
     releaseMeasurements(measurementsRef.current, [])
@@ -3156,6 +3374,9 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     setDevReport(null)
     setInsights(NO_INSIGHTS)
     setDesignDiff(null)
+    await clearDeviceKey()
+    await api.remove(Object.values(STORAGE_KEYS))
+    await api.removeSession(Object.values(SESSION_KEYS)).catch(() => undefined)
     // Said on the pairing screen, which is what replaces this one: the key is
     // gone from this browser, and the Host still lists the device until it is
     // revoked there. No call reaches the Host from here — a revoked or
@@ -3332,6 +3553,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
         failure={state.kind === "unpaired" ? state.failure : undefined}
         disconnected={disconnected}
         onSubmit={(code) => void onPair(code)}
+        {...(unsavedPairing ? { onRetrySave: () => void finalizePairing(unsavedPairing) } : {})}
         onLocalMode={() => void enterLocalMode()}
       />
     )
@@ -4505,12 +4727,7 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
           </Button>
         ) : null}
         {hostCapability ? (
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={submitting}
-            onClick={() => void enterLocalMode()}
-          >
+          <Button variant="outline" size="sm" onClick={() => void enterLocalMode()}>
             {api.message("useLocalMode")}
           </Button>
         ) : null}

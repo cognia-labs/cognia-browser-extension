@@ -52,6 +52,8 @@ export type PairFailure =
    */
   | { code: "invalid"; reason: BrowserEnrollmentInvalidReason; message: string }
   | { code: "permission_denied" }
+  | { code: "permission_failed" }
+  | { code: "save_failed" }
   | { code: "rejected"; message: string }
 
 export type PairOutcome = { ok: true; pairing: PairingRecord } | { ok: false; failure: PairFailure }

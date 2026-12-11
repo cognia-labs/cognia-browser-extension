@@ -62,6 +62,18 @@
   "pairPermissionDenied": {
     "message": "Without that permission the extension cannot reach Cognia at all."
   },
+  "pairPermissionFailed": {
+    "message": "Could not check or request browser access. Try again."
+  },
+  "pairSaveFailed": {
+    "message": "Cognia registered this browser, but saving the pairing locally failed. Retry saving without reusing the old code."
+  },
+  "pairRetrySave": {
+    "message": "Retry saving pairing"
+  },
+  "submitPrepareFailed": {
+    "message": "Could not save submission state before sending. Nothing was sent; try again."
+  },
   "pairGrant": {
     "message": "Grant access"
   },

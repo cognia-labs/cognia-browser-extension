@@ -53,6 +53,8 @@ describe("PairScreen", () => {
       [{ code: "wrong_format" }, "pairWrongFormat"],
       [{ code: "version_mismatch", got: 9 }, "pairVersionMismatch"],
       [{ code: "permission_denied" }, "pairPermissionDenied"],
+      [{ code: "permission_failed" }, "pairPermissionFailed"],
+      [{ code: "save_failed" }, "pairSaveFailed"],
       // Translated by reason: the decoder's message is an English diagnostic
       // and never reaches the screen.
       [
@@ -123,5 +125,22 @@ describe("PairScreen", () => {
   it("shows no failure until there is one", () => {
     render(<PairScreen api={api} busy={false} needsPermission onSubmit={jest.fn()} />)
     expect(screen.queryByTestId("pair-failure")).toBeNull()
+  })
+
+  it("offers local-save recovery when Host registered the browser but local storage failed (U06)", () => {
+    const onRetrySave = jest.fn()
+    render(
+      <PairScreen
+        api={api}
+        busy={false}
+        needsPermission={false}
+        failure={{ code: "save_failed" }}
+        onSubmit={jest.fn()}
+        onRetrySave={onRetrySave}
+      />
+    )
+    expect(screen.getByTestId("pair-failure")).toHaveTextContent("pairSaveFailed")
+    fireEvent.click(screen.getByTestId("pair-retry-save"))
+    expect(onRetrySave).toHaveBeenCalledTimes(1)
   })
 })

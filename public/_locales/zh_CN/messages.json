@@ -62,6 +62,18 @@
   "pairPermissionDenied": {
     "message": "没有这个权限，扩展根本连不上 Cognia。"
   },
+  "pairPermissionFailed": {
+    "message": "无法检查或请求浏览器权限，请重试。"
+  },
+  "pairSaveFailed": {
+    "message": "Cognia 已登记此浏览器，但本地保存配对信息失败。请重试保存，无需重复使用旧配对码。"
+  },
+  "pairRetrySave": {
+    "message": "重试保存配对"
+  },
+  "submitPrepareFailed": {
+    "message": "发送前无法保存提交状态。尚未发出请求，请重试。"
+  },
   "pairGrant": {
     "message": "授予访问权限"
   },
