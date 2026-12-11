@@ -229,7 +229,12 @@ export default defineBackground(() => {
     }
     if (isAgentControlMessage(message)) {
       void ready
-        .then(() => worker.runtime.control(message, sender.tab?.id))
+        .then(() =>
+          worker.onControlMessage(message, {
+            ...(sender.tab?.id !== undefined ? { tabId: sender.tab.id } : {}),
+            ...(sender.url !== undefined ? { url: sender.url } : {}),
+          })
+        )
         .then(sendResponse, () => sendResponse(false))
       return true
     }
@@ -259,8 +264,19 @@ export default defineBackground(() => {
       const tabId = sender.tab.id
       void ready
         .then(async () => {
-          if (isRecordingStepMessage(message)) await worker.recordings.step(tabId, message.step)
-          else await worker.recordings.stopTab(tabId)
+          if (isRecordingStepMessage(message)) {
+            await worker.recordings.step(tabId, message.step, {
+              ...(typeof message.recordingId === "string"
+                ? { recordingId: message.recordingId }
+                : {}),
+              ...(typeof message.generation === "number" ? { generation: message.generation } : {}),
+            })
+          } else {
+            await worker.recordings.stopTab(
+              tabId,
+              typeof message.recordingId === "string" ? message.recordingId : undefined
+            )
+          }
         })
         .then(
           () => sendResponse(true),
@@ -297,6 +313,7 @@ export default defineBackground(() => {
   chrome.tabs.onRemoved.addListener((tabId) => {
     void ready.then(() => worker.runtime.tabRemoved(tabId))
     void ready.then(() => worker.recordings.stopTab(tabId)).catch(() => undefined)
+    void ready.then(() => worker.networkRules.tabRemoved(tabId)).catch(() => undefined)
   })
 
   // A recording tab loaded a page: the recorder goes back in. A

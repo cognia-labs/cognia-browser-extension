@@ -374,6 +374,17 @@ export function createChromeBrowserApi(): BrowserApi {
         action: "stop-host-task",
         session,
       }),
+    async resumeAgentSession(session) {
+      if (
+        (await chrome.runtime.sendMessage({
+          kind: "cognia-agent-control",
+          session,
+          action: "resume",
+        })) !== true
+      ) {
+        throw new Error("browser_agent_resume_failed")
+      }
+    },
 
     async pickElement(tabId, hint) {
       await injectPicker(tabId)

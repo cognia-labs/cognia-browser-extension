@@ -557,6 +557,18 @@
   "agentControlStopNone": {
     "message": "Cognia had no task running for it."
   },
+  "agentControlResume": {
+    "message": "Resume"
+  },
+  "agentControlResuming": {
+    "message": "Resuming…"
+  },
+  "agentControlResumeFailed": {
+    "message": "Could not resume browser control. Try again."
+  },
+  "agentControlPausedNoTabs": {
+    "message": "No tabs remain open. Resume to allow future browser actions in this conversation."
+  },
   "siteQuestionFrom": {
     "message": "Asked by: $CONVERSATION$",
     "placeholders": {

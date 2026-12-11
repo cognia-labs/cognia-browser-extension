@@ -187,9 +187,15 @@ export function Recordings({
 
   const start = async () => {
     if (!currentTab || !site) return
+    setNotice(null)
     // In the click: the recorder goes back in on every load of this site.
-    if (!(await api.requestPermissions({ origins: [site] }))) {
-      setNotice(message("recordingsNeedSite"))
+    try {
+      if (!(await api.requestPermissions({ origins: [site] }))) {
+        setNotice(message("recordingsNeedSite"))
+        return
+      }
+    } catch {
+      setNotice(message("recordingsFailed"))
       return
     }
     await run({ op: "start", tabId: currentTab.id })

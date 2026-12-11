@@ -557,6 +557,18 @@
   "agentControlStopNone": {
     "message": "Cognia 中没有该会话正在运行的任务。"
   },
+  "agentControlResume": {
+    "message": "恢复"
+  },
+  "agentControlResuming": {
+    "message": "正在恢复…"
+  },
+  "agentControlResumeFailed": {
+    "message": "无法恢复浏览器控制权限，请重试。"
+  },
+  "agentControlPausedNoTabs": {
+    "message": "已无关联标签页。点击恢复后可允许此对话再次操作浏览器。"
+  },
   "siteQuestionFrom": {
     "message": "请求来自：$CONVERSATION$",
     "placeholders": {

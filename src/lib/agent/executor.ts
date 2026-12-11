@@ -721,15 +721,23 @@ export function createAgentExecutor(deps: ExecutorDeps) {
             `no page ${tabId} in this conversation`
           )
         }
+        const owned = current.ownedTabIds.includes(tabId)
+        const beforeTab = owned ? null : await browser.getTab(tabId).catch(() => null)
         // A tab the person had open before is let go, never closed: the agent
         // was a guest in it.
-        if (current.ownedTabIds.includes(tabId))
-          await browser.removeTab(tabId).catch(() => undefined)
+        if (owned) await browser.removeTab(tabId).catch(() => undefined)
         else {
           await browser.run(tabId, "ISOLATED", pageActingBar, [null]).catch(() => undefined)
           await browser.ungroup([tabId]).catch(() => undefined)
         }
         await sessions.updateSession(sessionId, now(), (s) => withoutTab(s, tabId), checkActive)
+        // End any agent recording this conversation started in the released
+        // tab (preserving any user recording and other tabs), and recompute
+        // rules so the leaving session's mocks come out of the open page.
+        await deps.recordings?.stopSessionTab(sessionId, tabId).catch(() => undefined)
+        await deps.networkRules
+          ?.tabReleased(sessionId, tabId, beforeTab?.url)
+          .catch(() => undefined)
         return null
       }
       case "back":

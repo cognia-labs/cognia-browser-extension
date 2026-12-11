@@ -91,6 +91,12 @@ export function createNetworkRules(deps: NetworkRulesDeps) {
   const upcoming = new Set<string>()
   /** Hosts the last sync registered the gate for, for a conversation's page rules. */
   let gated = new Set<string>()
+  /**
+   * Tabs just let go by a conversation: if they were mid-navigation when
+   * released (so `document_start` already handed out the leaving session's
+   * rules), repaint them once that load finishes.
+   */
+  const recentlyReleased = new Set<number>()
 
   async function ownerOf(tabId: number) {
     const sessions = await deps.sessions()
@@ -186,13 +192,44 @@ export function createNetworkRules(deps: NetworkRulesDeps) {
      */
     async tabUpdated(tabId: number, url: string | undefined, complete: boolean): Promise<void> {
       const owner = await ownerOf(tabId)
-      if (!owner || !(await hasPageRules(owner.id))) return
+      if (!owner) {
+        if (complete && recentlyReleased.delete(tabId)) {
+          await deps.browser
+            .runPageRules(tabId, await pageRulesFor(tabId, url))
+            .catch(() => undefined)
+        }
+        return
+      }
+      recentlyReleased.delete(tabId)
+      if (!(await hasPageRules(owner.id))) return
       const host = hostOf(url)
       if (host && !gated.has(host)) await sync().catch(() => undefined)
       if (complete)
         await deps.browser
           .runPageRules(tabId, await pageRulesFor(tabId, url))
           .catch(() => undefined)
+    },
+
+    /**
+     * A conversation released `tabId` (while it may still hold other tabs).
+     * Sync DNR/gate scope to the conversation's remaining tabs and repaint the
+     * released tab's page rules so only non-leaving rules remain active.
+     */
+    async tabReleased(sessionId: string, tabId: number, url?: string): Promise<void> {
+      const had = ((await store.agentSets())[sessionId] ?? []).length > 0
+      if (!had) return
+      recentlyReleased.add(tabId)
+      await sync().catch(() => undefined)
+      const liveUrl = (await deps.browser.tabUrl(tabId).catch(() => null)) ?? url
+      if (liveUrl) {
+        await repaint([{ id: tabId, url: liveUrl }])
+      } else {
+        recentlyReleased.delete(tabId)
+      }
+    },
+
+    tabRemoved(tabId: number): void {
+      recentlyReleased.delete(tabId)
     },
 
     /**

@@ -178,6 +178,12 @@ export interface ListOptions {
   pageToken?: string
   /** Case-insensitive match on title and host. */
   query?: string
+  /** Abort this request if the caller gives up waiting. */
+  signal?: AbortSignal
+}
+
+export interface CallOptions {
+  signal?: AbortSignal
 }
 
 /**
@@ -194,7 +200,10 @@ export interface HostClient {
    * custom properties underneath it are a palette only the Host can build, so
    * flipping locally would paint a light layout in dark colours.
    */
-  capability(preferredMode?: "light" | "dark"): Promise<BrowserCompanionCapabilityV1>
+  capability(
+    preferredMode?: "light" | "dark",
+    options?: CallOptions
+  ): Promise<BrowserCompanionCapabilityV1>
   /**
    * Submit a capture.
    *
@@ -208,7 +217,7 @@ export interface HostClient {
    */
   submit(
     request: BrowserContextSubmitRequestV1,
-    options?: { idempotencyKey?: string }
+    options?: { idempotencyKey?: string; signal?: AbortSignal }
   ): Promise<BrowserContextSubmitResponseV1>
   list(options?: ListOptions): Promise<BrowserContextSubmissionSummaryPageV1>
   /**
@@ -219,9 +228,9 @@ export interface HostClient {
    * belonging to another device exactly as it answers a missing one, so a
    * rejection here says nothing about whether the id exists.
    */
-  get(submissionId: string): Promise<BrowserContextSubmissionStatusV1>
+  get(submissionId: string, options?: CallOptions): Promise<BrowserContextSubmissionStatusV1>
   /** The status, plus what the task said, when it has said anything. */
-  result(submissionId: string): Promise<BrowserContextResultV1>
+  result(submissionId: string, options?: CallOptions): Promise<BrowserContextResultV1>
   /**
    * Stop the task a submission started.
    *
@@ -229,7 +238,7 @@ export interface HostClient {
    * wheel — the run is fine and the desktop is driving it, which the panel says
    * rather than reporting a failure the user cannot act on from here.
    */
-  cancel(submissionId: string): Promise<BrowserContextSubmissionStatusV1>
+  cancel(submissionId: string, options?: CallOptions): Promise<BrowserContextSubmissionStatusV1>
   /** Stage an attachment for a submission (ADR-0228 §3). */
   uploadInit(
     request: BrowserAttachmentUploadInitRequestV1
@@ -282,11 +291,38 @@ export function createHostClient({
     fetchImpl,
   })
 
+  function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (!signal) return promise
+    if (signal.aborted) {
+      void promise.catch(() => undefined)
+      return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"))
+    }
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => {
+        void promise.catch(() => undefined)
+        reject(signal.reason ?? new DOMException("Aborted", "AbortError"))
+      }
+      signal.addEventListener("abort", onAbort, { once: true })
+      promise.then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort)
+          resolve(value)
+        },
+        (error) => {
+          signal.removeEventListener("abort", onAbort)
+          reject(error)
+        }
+      )
+    })
+  }
+
   async function call<T>(
     command: string,
     args: Record<string, unknown>,
-    idempotencyKey?: string
+    options?: { idempotencyKey?: string; signal?: AbortSignal }
   ): Promise<T> {
+    const signal = options?.signal
+    signal?.throwIfAborted()
     const path = `/api/_rpc/${command}`
     const extra: Record<string, string> = {
       "Content-Type": "application/json",
@@ -295,52 +331,58 @@ export function createHostClient({
     // is refused with `idempotency_key_forbidden`, so this is not "always send
     // one to be safe" — the header is as much a declaration as a value.
     if (command === "browser_context_submit" && typeof args.submissionId === "string") {
-      extra["Idempotency-Key"] = idempotencyKey ?? args.submissionId
+      extra["Idempotency-Key"] = options?.idempotencyKey ?? args.submissionId
     }
     // The Host parses the header as a UUID; see FRESH_KEY_COMMANDS.
     if (FRESH_KEY_COMMANDS.has(command)) {
       extra["Idempotency-Key"] = crypto.randomUUID()
     }
-    const body = await session.authorized("POST", path, async (auth) =>
-      expectCompanionJson(
-        fetchImpl(`${pairing.baseUrl}${path}`, {
-          method: "POST",
-          headers: { ...auth, ...extra },
-          body: JSON.stringify(args),
-        })
-      )
+    const body = await raceAbort(
+      session.authorized("POST", path, async (auth) => {
+        signal?.throwIfAborted()
+        return expectCompanionJson(
+          fetchImpl(`${pairing.baseUrl}${path}`, {
+            method: "POST",
+            headers: { ...auth, ...extra },
+            body: JSON.stringify(args),
+            ...(signal ? { signal } : {}),
+          })
+        )
+      }),
+      signal
     )
     return unwrapRpcResult<T>(body)
   }
 
   return {
-    capability: (preferredMode) =>
+    capability: (preferredMode, options) =>
       call<BrowserCompanionCapabilityV1>(
         "browser_companion_capability",
-        preferredMode ? { preferredMode } : {}
+        preferredMode ? { preferredMode } : {},
+        options
       ),
     submit: (request, options) =>
       call<BrowserContextSubmitResponseV1>(
         "browser_context_submit",
         request as unknown as Record<string, unknown>,
-        options?.idempotencyKey
+        options
       ),
     list: (options = {}) =>
-      call<BrowserContextSubmissionSummaryPageV1>("browser_context_list", {
-        ...(options.limit ? { pageSize: options.limit } : {}),
-        ...(options.pageToken ? { pageToken: options.pageToken } : {}),
-        ...(options.query?.trim() ? { query: options.query.trim() } : {}),
-      }),
-    get: (submissionId) =>
-      call<BrowserContextSubmissionStatusV1>("browser_context_get", {
-        submissionId,
-      }),
-    result: (submissionId) =>
-      call<BrowserContextResultV1>("browser_context_result", { submissionId }),
-    cancel: (submissionId) =>
-      call<BrowserContextSubmissionStatusV1>("browser_context_cancel", {
-        submissionId,
-      }),
+      call<BrowserContextSubmissionSummaryPageV1>(
+        "browser_context_list",
+        {
+          ...(options.limit ? { pageSize: options.limit } : {}),
+          ...(options.pageToken ? { pageToken: options.pageToken } : {}),
+          ...(options.query?.trim() ? { query: options.query.trim() } : {}),
+        },
+        options.signal ? { signal: options.signal } : undefined
+      ),
+    get: (submissionId, options) =>
+      call<BrowserContextSubmissionStatusV1>("browser_context_get", { submissionId }, options),
+    result: (submissionId, options) =>
+      call<BrowserContextResultV1>("browser_context_result", { submissionId }, options),
+    cancel: (submissionId, options) =>
+      call<BrowserContextSubmissionStatusV1>("browser_context_cancel", { submissionId }, options),
     uploadInit: (request) =>
       call<BrowserAttachmentUploadInitResponseV1>(
         "browser_attachment_upload_init",

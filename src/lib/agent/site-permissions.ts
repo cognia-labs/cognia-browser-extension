@@ -84,6 +84,8 @@ export interface SitePermissionDeps {
   newId: () => string
   /** Called when a question is raised, so the badge and notification can say so. */
   onQuestion: (question: SiteQuestion) => void
+  /** Called when pending questions are removed (answered, expired, cancelled or dropped). */
+  onQuestionsChange?: () => void
   /** Whether the session already has a once-grant for the origin. */
   hasOnce: (session: string, origin: string) => Promise<boolean>
   /** Record a once-grant on the session. */
@@ -104,8 +106,10 @@ export class SitePermissions {
     }
   ): Promise<T> {
     const run = this.questionQueue.then(async () => {
-      const next = change(await this.questions())
+      const before = await this.questions()
+      const next = change(before)
       await this.deps.session.set(PENDING_SITE_QUESTIONS_KEY, next.questions)
+      if (next.questions.length < before.length) this.deps.onQuestionsChange?.()
       return next.result
     })
     this.questionQueue = run.catch(() => undefined)
@@ -154,14 +158,15 @@ export class SitePermissions {
 
     let question: SiteQuestion | undefined
     let registered = false
-    const leave = (cancelled: boolean) => {
+    let allowed = false
+    const leave = (retireIfLast: boolean) => {
       if (!registered || !question) return
       registered = false
       const count = (this.waiters.get(question.id) ?? 1) - 1
       if (count > 0) this.waiters.set(question.id, count)
       else {
         this.waiters.delete(question.id)
-        if (cancelled) this.retired.add(question.id)
+        if (retireIfLast) this.retired.add(question.id)
       }
     }
     const aborted = () => leave(true)
@@ -189,17 +194,21 @@ export class SitePermissions {
       })
       if (created) this.deps.onQuestion(question!)
       signal?.throwIfAborted()
-      await this.awaitAnswer(question!, deadline, signal)
+      await this.awaitAnswer(question!, deadline, signal, () => leave(true))
+      allowed = true
     } finally {
       signal?.removeEventListener("abort", aborted)
-      leave(signal?.aborted ?? false)
+      leave(!allowed)
       if (question && this.retired.has(question.id)) {
         const id = question.id
-        await this.updateQuestions((questions) => ({
-          questions: questions.filter((entry) => entry.id !== id),
-          result: undefined,
-        }))
-        this.retired.delete(id)
+        try {
+          await this.updateQuestions((questions) => ({
+            questions: questions.filter((entry) => entry.id !== id),
+            result: undefined,
+          }))
+        } finally {
+          this.retired.delete(id)
+        }
       }
     }
   }
@@ -207,7 +216,8 @@ export class SitePermissions {
   private awaitAnswer(
     question: SiteQuestion,
     deadline: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onEndedWithoutGrant?: () => void
   ): Promise<void> {
     return new Promise((resolve, reject) => {
       let settled = false
@@ -218,8 +228,14 @@ export class SitePermissions {
         stopQuestions()
         stopDecisions()
         signal?.removeEventListener("abort", aborted)
-        if (outcome === "allowed") resolve()
-        else if (outcome === "cancelled") reject(signal?.reason)
+        if (outcome === "allowed") {
+          resolve()
+          return
+        }
+        // Mark the waiter gone synchronously on timeout/cancel/block so a late
+        // panel answer arriving before finally's storage write cannot grant it.
+        onEndedWithoutGrant?.()
+        if (outcome === "cancelled") reject(signal?.reason)
         else if (outcome === "blocked") {
           reject(
             new AgentOperationError(
@@ -264,19 +280,25 @@ export class SitePermissions {
    * Record the person's answer — called from the panel, in their click.
    * "once" grants this conversation only; "always" and "never" stand.
    */
-  async answer(questionId: string, answer: SiteAnswer): Promise<void> {
-    const questions = await this.questions()
-    const question = questions.find((entry) => entry.id === questionId)
-    if (!question) return
-    if (answer === "once") await this.deps.grantOnce(question.session, question.origin)
-    else await this.setDecision(question.origin, answer)
-    // Every question about the same origin is settled by one standing answer.
-    await this.updateQuestions((current) => ({
-      questions: current.filter((entry) =>
+  answer(questionId: string, answer: SiteAnswer): Promise<void> {
+    const run = this.questionQueue.then(async () => {
+      if (this.retired.has(questionId)) return
+      const current = await this.questions()
+      const question = current.find((entry) => entry.id === questionId)
+      if (!question) return
+      // Write the grant before removing the question: waiters react to the
+      // question list change and treat a vanished ungranted question as blocked.
+      if (answer === "once") await this.deps.grantOnce(question.session, question.origin)
+      else await this.setDecision(question.origin, answer)
+      // Every question about the same origin is settled by one standing answer.
+      const next = current.filter((entry) =>
         answer === "once" ? entry.id !== questionId : entry.origin !== question.origin
-      ),
-      result: undefined,
-    }))
+      )
+      await this.deps.session.set(PENDING_SITE_QUESTIONS_KEY, next)
+      if (next.length < current.length) this.deps.onQuestionsChange?.()
+    })
+    this.questionQueue = run.catch(() => undefined)
+    return run
   }
 
   /** Drop a session's questions — when it ends or is taken over. */

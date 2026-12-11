@@ -842,6 +842,67 @@ describe("createAgentExecutor", () => {
     expect(await h.recordings.isRecording(tabId)).toBe(false)
   })
 
+  it("cleans up the leaving session's agent recording and page rules on close_page of a borrowed tab while keeping user state and other tabs (F02)", async () => {
+    const h = harness({ decisions: ALWAYS, networkRules: true, recordings: true })
+    // User already has a saved site rule on example.com.
+    await h.networkRules.command({
+      op: "add-group",
+      name: "Saved",
+      sites: ["example.com"],
+      rules: [{ match: "/saved", action: "respond", status: 202 }],
+    })
+    // Borrowed tab 5 (not owned by the agent) + agent-created tab.
+    h.addTab({ id: 5, url: "https://example.com/" })
+    await h.run("bind", { startTabId: 5 })
+    const created = (await h.run("create_page", { url: "https://example.com/other" })) as {
+      id: string
+    }
+    const ownedTabId = Number(created.id)
+    // Apply agent rules across both tabs and start agent recording on borrowed tab 5.
+    await h.run("activate_page", { pageId: 5 })
+    await h.run("set_network_rules", {
+      rules: [
+        { match: "/agent-mock", action: "respond", status: 503 },
+        { match: "/agent-fail", action: "fail" },
+      ],
+    })
+    await h.run("start_recording")
+    expect(await h.recordings.isRecording(5)).toBe(true)
+    expect(h.rulesBrowser.pages.get(5)).toEqual([
+      expect.objectContaining({ match: "/agent-mock", status: 503 }),
+      expect.objectContaining({ match: "/saved", status: 202 }),
+    ])
+    expect(h.rulesBrowser.session[0]!.condition.tabIds).toEqual([5, ownedTabId])
+
+    // Release borrowed tab 5 via close_page: tab stays open, agent recording stops,
+    // agent page rules are removed (saved site rule stays), and ownedTabId keeps agent rules.
+    await h.run("close_page", { pageId: 5 })
+    expect(h.tabs.has(5)).toBe(true)
+    expect(await h.recordings.isRecording(5)).toBe(false)
+    expect(h.rulesBrowser.pages.get(5)).toEqual([
+      expect.objectContaining({ match: "/saved", status: 202 }),
+    ])
+    expect(h.rulesBrowser.session[0]!.condition.tabIds).toEqual([ownedTabId])
+    // A late navigation complete on the released tab also stays clean of agent rules.
+    await h.networkRules.tabUpdated(5, "https://example.com/next", true)
+    expect(h.rulesBrowser.pages.get(5)).toEqual([
+      expect.objectContaining({ match: "/saved", status: 202 }),
+    ])
+    // Repeated close_page fails cleanly without leaving active state.
+    await expect(h.run("close_page", { pageId: 5 })).rejects.toMatchObject({
+      code: "browser_page_not_found",
+    })
+  })
+
+  it("preserves a user recording on a borrowed tab when close_page releases it (F02)", async () => {
+    const h = harness({ decisions: ALWAYS, recordings: true })
+    h.addTab({ id: 5, url: "https://example.com/" })
+    await h.recordings.start(5, { byAgent: false })
+    await h.run("bind", { startTabId: 5 })
+    await h.run("close_page", { pageId: 5 })
+    expect(await h.recordings.isRecording(5)).toBe(true)
+  })
+
   it("answers request rules as unknown in a build without them", async () => {
     const h = harness({ decisions: ALWAYS })
     await h.run("navigate", { url: "https://example.com/" })

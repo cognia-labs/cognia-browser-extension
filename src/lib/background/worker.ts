@@ -24,6 +24,7 @@ import { AGENT_PROFILE } from "../agent/protocol"
 
 import {
   createAgentRuntime,
+  type AgentControlMessage,
   type AgentRuntime,
   type HostCancelOutcome,
 } from "../agent/agent-runtime"
@@ -75,10 +76,16 @@ export const STATUS_PAGE_SIZE = 50
  * Unsettled tasks past the newest page that one read follows by id. A task
  * still running when fifty newer ones finished is followed to its end rather
  * than dropped from the badge; past this many, the oldest are let go.
+ * Coverage window per poll is deliberately bounded to `STATUS_PAGE_SIZE` (50)
+ * newest rows plus at most `MAX_FOLLOWED` (20) off-page unsettled tasks (F07).
  */
 export const MAX_FOLLOWED = 20
 /** Pages of the list Stop searches for a conversation's task (fifty rows each). */
 export const MAX_CANCEL_PAGES = 40
+/** Bounded timeout for one background status poll request or follow-up batch. */
+export const STATUS_REQUEST_TIMEOUT_MS = 10_000
+/** Bounded total wait for asking the Host to cancel a stopped conversation's task. */
+export const CANCEL_REQUEST_TIMEOUT_MS = 10_000
 /** Notification ids carry what they are about, so a click knows where to go. */
 export const NOTIFICATION_PREFIX = "cognia:"
 
@@ -137,11 +144,41 @@ export function createWorker(deps: WorkerDeps) {
   let preferences: ExtensionPreferences = parsePreferences(null)
   let localMode = false
   let pairingLoad = 0
+  let connectionVersion = 0
   let panelPorts = 0
   let keepPolling = false
   let refreshing: Promise<void> | null = null
   let refreshAgain = false
   let permissionChanges: Promise<unknown> = Promise.resolve()
+
+  const pairingOwner = (record: PairingRecord | null) =>
+    record ? `${record.baseUrl}#${record.deviceId}` : null
+
+  /** Run a Host RPC call with a bounded timeout and abort signal. */
+  async function boundedHostCall<T>(
+    timeoutMs: number,
+    work: (signal: AbortSignal) => Promise<T>
+  ): Promise<T> {
+    if (timeoutMs <= 0) throw new Error("host_request_timeout")
+    const controller = new AbortController()
+    let timer: unknown
+    let timedOut = false
+    const workPromise = Promise.resolve().then(() => work(controller.signal))
+    const timeout = new Promise<never>((_, reject) => {
+      timer = deps.setTimeout(() => {
+        timedOut = true
+        const error = new Error("host_request_timeout")
+        controller.abort(error)
+        reject(error)
+      }, timeoutMs)
+    })
+    try {
+      return await Promise.race([workPromise, timeout])
+    } finally {
+      if (timer !== undefined) deps.clearTimeout(timer)
+      if (timedOut) void workPromise.catch(() => undefined)
+    }
+  }
 
   // Its sessions are the runtime's, read lazily: the two are built together.
   const networkRules = createNetworkRules({
@@ -168,6 +205,7 @@ export function createWorker(deps: WorkerDeps) {
     sleep: deps.sleep,
     newId: deps.newId,
     onQuestion: (question) => void announceQuestion(question),
+    onQuestionsChange: () => void refreshBadgeOnly(),
     cancelConversation: (sessionId) => cancelConversation(sessionId),
     networkRules,
     recordings,
@@ -234,6 +272,32 @@ export function createWorker(deps: WorkerDeps) {
     await deps.setBadge(badgeFor(lastCounts, await questionCount())).catch(() => undefined)
   }
 
+  /**
+   * Restore badge and polling state purely from local session storage so
+   * worker cold-start readiness never blocks on a slow or hanging Host.
+   */
+  async function restoreLocalStatus(): Promise<void> {
+    if (!client) {
+      lastCounts = { running: 0, needsInput: 0 }
+      keepPolling = false
+      await refreshBadgeOnly()
+      return
+    }
+    const owner = pairingOwner(pairing)
+    const snapshot = await deps.session.get<StatusSnapshot>(STATUS_SNAPSHOT_KEY).catch(() => null)
+    if (snapshot && (!owner || snapshot.owner === owner)) {
+      const cached: StatusItem[] = Object.entries(snapshot.statuses).map(
+        ([submissionId, status]) => ({ submissionId, status })
+      )
+      lastCounts = countStatuses(cached)
+      keepPolling = shouldKeepPolling(cached)
+    } else {
+      lastCounts = { running: 0, needsInput: 0 }
+      keepPolling = false
+    }
+    await refreshBadgeOnly()
+  }
+
   async function readStatus(): Promise<void> {
     if (!client) {
       lastCounts = { running: 0, needsInput: 0 }
@@ -242,19 +306,25 @@ export function createWorker(deps: WorkerDeps) {
       return
     }
     const readingClient = client
+    const startConn = connectionVersion
     let items: BrowserContextSubmissionSummaryV1[]
     try {
-      items = (await client.list({ limit: STATUS_PAGE_SIZE })).items
+      items = (
+        await boundedHostCall(STATUS_REQUEST_TIMEOUT_MS, (signal) =>
+          readingClient.list({ limit: STATUS_PAGE_SIZE, signal })
+        )
+      ).items
     } catch {
-      // Host down or unreachable: keep the alarm, so the badge recovers when
-      // it is back, and leave the last badge rather than blanking it.
+      if (client !== readingClient || connectionVersion !== startConn) return
+      // Host down, unreachable or timed out: keep the alarm, so the badge
+      // recovers when it is back, and leave the last badge rather than blanking it.
       keepPolling = true
       return
     }
-    if (client !== readingClient) return
+    if (client !== readingClient || connectionVersion !== startConn) return
     const snapshot = (await deps.session.get<StatusSnapshot>(STATUS_SNAPSHOT_KEY)) ?? EMPTY_SNAPSHOT
-    const followed = await follow(readingClient, snapshot, items)
-    if (client !== readingClient) return
+    const followed = await follow(readingClient, startConn, snapshot, items)
+    if (client !== readingClient || connectionVersion !== startConn) return
     const all: StatusItem[] = [...items, ...followed]
     lastCounts = countStatuses(all)
     keepPolling = shouldKeepPolling(all)
@@ -282,15 +352,21 @@ export function createWorker(deps: WorkerDeps) {
    */
   async function follow(
     readingClient: HostClient,
+    startConn: number,
     snapshot: StatusSnapshot,
     items: readonly StatusItem[]
   ): Promise<StatusItem[]> {
     const followed: StatusItem[] = []
+    const deadline = deps.now() + STATUS_REQUEST_TIMEOUT_MS
     for (const submissionId of followUps(snapshot, items, MAX_FOLLOWED)) {
+      if (client !== readingClient || connectionVersion !== startConn) return []
       const known = snapshot.tracked?.[submissionId]
       const label = known?.label ? { title: known.label } : {}
+      const remaining = Math.max(0, deadline - deps.now())
       try {
-        const status = await readingClient.get(submissionId)
+        const status = await boundedHostCall(remaining, (signal) =>
+          readingClient.get(submissionId, { signal })
+        )
         const sessionId = status.sessionId ?? known?.sessionId
         followed.push({
           submissionId,
@@ -354,6 +430,7 @@ export function createWorker(deps: WorkerDeps) {
       (next?.deviceId ?? null) !== (pairing?.deviceId ?? null) ||
       (next?.baseUrl ?? null) !== (pairing?.baseUrl ?? null)
     if (!changed && (client || !next)) return
+    connectionVersion += 1
     client?.invalidate()
     socket.stop()
     pairing = next
@@ -367,7 +444,7 @@ export function createWorker(deps: WorkerDeps) {
     // A woken worker loads its client again; what it saw of that same
     // pairing's tasks is still true, and forgetting it would lose what
     // finished while it slept and the tasks it follows past the first page.
-    const owner = next ? `${next.baseUrl}#${next.deviceId}` : undefined
+    const owner = pairingOwner(next) ?? undefined
     const stored = await deps.session.get<StatusSnapshot>(STATUS_SNAPSHOT_KEY).catch(() => null)
     if (load !== pairingLoad || (owner && stored?.owner === owner)) return
     await deps.session.set(
@@ -384,26 +461,45 @@ export function createWorker(deps: WorkerDeps) {
    * first; then the list, the only index from conversation to submission this
    * device may read, newest first, where the first unsettled match is the one
    * acting. "none" is said only when the whole list was read and nothing in
-   * it is still going; anything the Host did not answer is "failed".
+   * it is still going; anything the Host did not answer (or timed out) is
+   * "failed". Returning `null` indicates the pairing switched to another Host
+   * while waiting so the stale answer must not be merged.
    */
-  async function cancelConversation(sessionId: string): Promise<HostCancelOutcome> {
+  async function cancelConversation(sessionId: string): Promise<HostCancelOutcome | null> {
     const reading = client
     if (!reading) return "failed"
+    const startConn = connectionVersion
+    const startOwner = pairingOwner(pairing)
+    const deadline = deps.now() + CANCEL_REQUEST_TIMEOUT_MS
+    const staleOutcome = (): HostCancelOutcome | null | undefined => {
+      if (client === reading && connectionVersion === startConn) return undefined
+      const currentOwner = pairingOwner(pairing)
+      return currentOwner && currentOwner !== startOwner ? null : "failed"
+    }
     const tried = new Set<string>()
-    const cancel = async (submissionId: string): Promise<HostCancelOutcome | "refused"> => {
+    const cancel = async (submissionId: string): Promise<HostCancelOutcome | "refused" | null> => {
+      const stale = staleOutcome()
+      if (stale !== undefined) return stale
       tried.add(submissionId)
+      const remaining = Math.max(0, deadline - deps.now())
       try {
-        await reading.cancel(submissionId)
+        await boundedHostCall(remaining, (signal) => reading.cancel(submissionId, { signal }))
       } catch (error) {
+        const afterStale = staleOutcome()
+        if (afterStale !== undefined) return afterStale
         const code = error instanceof CompanionApiError ? error.code : ""
         // Another device is driving it: running, and not stopped from here.
         return isRefusal(error) && code !== "session_driven_elsewhere" ? "refused" : "failed"
       }
+      const afterStale = staleOutcome()
+      if (afterStale !== undefined) return afterStale
       void refreshStatus()
       return "cancelled"
     }
     const snapshot = (await deps.session.get<StatusSnapshot>(STATUS_SNAPSHOT_KEY)) ?? EMPTY_SNAPSHOT
     for (const [submissionId, tracked] of Object.entries(snapshot.tracked ?? {})) {
+      const stale = staleOutcome()
+      if (stale !== undefined) return stale
       const status = snapshot.statuses[submissionId]
       if (tracked.sessionId !== sessionId || !status || isTerminalBrowserSubmissionStatus(status))
         continue
@@ -413,15 +509,24 @@ export function createWorker(deps: WorkerDeps) {
     }
     let pageToken: string | undefined
     for (let page = 0; page < MAX_CANCEL_PAGES; page++) {
+      const stale = staleOutcome()
+      if (stale !== undefined) return stale
+      const remaining = Math.max(0, deadline - deps.now())
       let result: Awaited<ReturnType<HostClient["list"]>>
       try {
-        result = await reading.list({
-          limit: STATUS_PAGE_SIZE,
-          ...(pageToken ? { pageToken } : {}),
-        })
+        result = await boundedHostCall(remaining, (signal) =>
+          reading.list({
+            limit: STATUS_PAGE_SIZE,
+            ...(pageToken ? { pageToken } : {}),
+            signal,
+          })
+        )
       } catch {
-        return "failed"
+        const afterStale = staleOutcome()
+        return afterStale !== undefined ? afterStale : "failed"
       }
+      const afterStale = staleOutcome()
+      if (afterStale !== undefined) return afterStale
       const match = result.items.find(
         (item) =>
           item.sessionId === sessionId &&
@@ -470,6 +575,21 @@ export function createWorker(deps: WorkerDeps) {
       return networkRules.sessionsChanged(sessions ?? {})
     },
 
+    /**
+     * An agent control message from either an owned tab's in-page bar or the
+     * extension's own side panel (`sender.url === panelUrl`, no tab).
+     */
+    onControlMessage(
+      message: AgentControlMessage,
+      sender: { tabId?: number; url?: string }
+    ): Promise<boolean> {
+      if (sender.tabId !== undefined) return runtime.control(message, sender.tabId)
+      if (sender.url?.split(/[?#]/)[0] === deps.panelUrl) {
+        return runtime.control(message, undefined, { fromPanel: true })
+      }
+      return Promise.resolve(false)
+    },
+
     onPermissionMessage(
       message: AgentPermissionMessage,
       senderUrl: string | undefined
@@ -490,7 +610,11 @@ export function createWorker(deps: WorkerDeps) {
       return run
     },
 
-    /** Every wake-up: rebuild the cache from storage, then reconcile. */
+    /**
+     * Every wake-up: rebuild local cache/rules/recordings/badge and reconcile
+     * immediately, then kick off remote status sync in the background so a slow
+     * or hanging Host never blocks local worker readiness.
+     */
     async start(): Promise<void> {
       preferences = parsePreferences(await deps.local.get(STORAGE_KEYS.preferences))
       localMode = (await deps.local.get(STORAGE_KEYS.localMode)) === true
@@ -498,7 +622,9 @@ export function createWorker(deps: WorkerDeps) {
       // Session rules do not survive a browser restart; the stored ones do.
       await networkRules.sync().catch(() => undefined)
       await recordings.sync().catch(() => undefined)
-      await refreshStatus()
+      await restoreLocalStatus()
+      await reconcile()
+      void refreshStatus()
     },
 
     async onAlarm(name: string): Promise<void> {
@@ -512,7 +638,9 @@ export function createWorker(deps: WorkerDeps) {
         localMode = value === true
         if (localMode) socket.stop()
         await loadPairing()
-        await refreshStatus()
+        await restoreLocalStatus()
+        await reconcile()
+        void refreshStatus()
       } else if (key === STORAGE_KEYS.preferences) {
         const before = preferences
         preferences = parsePreferences(value)
@@ -521,7 +649,9 @@ export function createWorker(deps: WorkerDeps) {
         await reconcile()
       } else if (key === STORAGE_KEYS.pairing) {
         await loadPairing()
-        await refreshStatus()
+        await restoreLocalStatus()
+        await reconcile()
+        void refreshStatus()
       }
     },
 

@@ -277,26 +277,128 @@ describe("createRecordings", () => {
     expect(await h.recordings.isRecording(5)).toBe(true)
   })
 
-  it("keeps a tab recording when the open page refuses the recorder, for its next load", async () => {
+  it("does not leave a tab active or evict history when injection throws or returns false, and allows retry (F04)", async () => {
     const h = harness({ 5: SHOP })
-    h.order.length = 0
-    const browserInject = jest.fn().mockRejectedValue(new Error("Frame was removed"))
-    const failing = createRecordings({
+    // Seed an existing completed recording to verify failed start preserves history.
+    await h.recordings.start(5, { byAgent: false })
+    await h.recordings.stopTab(5)
+    const beforeHistory = await h.local.get<unknown[]>(RECORDINGS_KEY)
+    expect(beforeHistory).toHaveLength(1)
+
+    let mode: "throw" | "false" | "ok" = "throw"
+    const browserInject = jest.fn(async () => {
+      if (mode === "throw") throw new Error("Frame was removed")
+      if (mode === "false") return false
+      return true
+    })
+    const removed: [number, string | undefined][] = []
+    let attempt = 0
+    const retryable = createRecordings({
       local: h.local,
       session: h.session,
       browser: {
         tabInfo: async () => SHOP,
         injectRecorder: browserInject,
-        removeRecorder: async () => [],
+        removeRecorder: async (tabId, expectedId) => {
+          removed.push([tabId, expectedId])
+          return []
+        },
         hasOrigin: async () => true,
         setRecorderScripts: async () => undefined,
       },
-      newId: () => "rec-x",
-      now: () => 1,
+      newId: () => `rec-try-${++attempt}`,
+      now: () => 200,
     })
-    await expect(failing.start(5, { byAgent: false })).rejects.toThrow("Frame was removed")
-    expect(await failing.isRecording(5)).toBe(true)
-    expect(await failing.askFor(5)).toEqual({ synthetic: false })
+
+    await expect(retryable.start(5, { byAgent: false })).rejects.toThrow("Frame was removed")
+    expect(await retryable.isRecording(5)).toBe(false)
+    expect(await retryable.askFor(5)).toBeNull()
+    expect(await h.local.get(RECORDINGS_KEY)).toEqual(beforeHistory)
+
+    mode = "false"
+    await expect(retryable.start(5, { byAgent: false })).rejects.toThrow(
+      "the recorder could not be started"
+    )
+    expect(await retryable.isRecording(5)).toBe(false)
+    expect(await h.local.get(RECORDINGS_KEY)).toEqual(beforeHistory)
+
+    // Retrying start actually invokes injectRecorder again and succeeds.
+    mode = "ok"
+    const started = await retryable.start(5, { byAgent: false })
+    expect(browserInject).toHaveBeenCalledTimes(3)
+    expect(started.id).toBe("rec-try-3")
+    expect(await retryable.isRecording(5)).toBe(true)
+    expect(removed.length).toBeGreaterThanOrEqual(2)
+  })
+
+  it("removes a late navigation injection after Stop and prevents mixing into a fresh Start (F05)", async () => {
+    const local = memoryStorageArea()
+    const session = memoryStorageArea()
+    let releaseLateInject!: () => void
+    let blockNextInject = false
+    const calls: string[] = []
+    let nextId = 0
+    const recordings = createRecordings({
+      local,
+      session,
+      browser: {
+        tabInfo: async () => SHOP,
+        injectRecorder: async (_tabId, opts) => {
+          calls.push(`inject:${opts.recordingId}:${opts.generation}`)
+          if (blockNextInject) {
+            blockNextInject = false
+            await new Promise<void>((resolve) => {
+              releaseLateInject = resolve
+            })
+          }
+          return true
+        },
+        removeRecorder: async (_tabId, expectedId) => {
+          calls.push(`remove:${expectedId ?? "any"}`)
+          // Return buffered typing only on the real Stop of rec-1.
+          return calls.filter((c) => c === "remove:rec-1").length === 1
+            ? [{ action: "fill", target: EMAIL, value: "buffered@shop.test", at: 5 }]
+            : []
+        },
+        hasOrigin: async () => true,
+        setRecorderScripts: async () => undefined,
+      },
+      newId: () => `rec-${++nextId}`,
+      now: () => 100,
+    })
+
+    // Start rec-1, then block a navigation-triggered injectRecorder.
+    await recordings.start(5, { byAgent: false })
+    blockNextInject = true
+    const lateLoad = recordings.tabLoaded(5)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    // Stop rec-1 while the navigation injection is blocked: buffered input is preserved.
+    const stopped = await recordings.stopTab(5)
+    expect(stopped).toMatchObject({ id: "rec-1", stepCount: 1 })
+    expect(await recordings.isRecording(5)).toBe(false)
+
+    // Unblock the late injection: it must immediately remove the stale recorder.
+    releaseLateInject()
+    await lateLoad
+    expect(calls.at(-1)).toBe("remove:rec-1")
+    // Late steps tagged with rec-1 are dropped even after a new recording starts.
+    await recordings.start(5, { byAgent: false })
+    expect(await recordings.step(5, click(10), { recordingId: "rec-1" })).toBe(false)
+    expect(await recordings.step(5, click(11), { recordingId: "rec-2" })).toBe(true)
+
+    // Now block a late load for rec-2, stop rec-2, immediately start rec-3, then release rec-2's load.
+    blockNextInject = true
+    const lateLoad2 = recordings.tabLoaded(5)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    await recordings.stopTab(5)
+    await recordings.start(5, { byAgent: false })
+    releaseLateInject()
+    await lateLoad2
+    // Cleanup targets ONLY stale rec-2, leaving rec-3 active.
+    expect(calls.at(-1)).toBe("remove:rec-2")
+    expect(await recordings.isRecording(5)).toBe(true)
+    expect(await recordings.askFor(5)).toMatchObject({ recordingId: "rec-3" })
   })
 
   it("registers the recorder for the recording tabs' sites, and answers it there", async () => {
@@ -307,8 +409,8 @@ describe("createRecordings", () => {
     await h.recordings.start(5, { byAgent: false })
     await h.recordings.start(6, { byAgent: true, sessionId: "s1" })
     expect(h.scripts).toEqual([["https://shop.test/*"]])
-    expect(await h.recordings.askFor(5)).toEqual({ synthetic: false })
-    expect(await h.recordings.askFor(6)).toEqual({ synthetic: true })
+    expect(await h.recordings.askFor(5)).toMatchObject({ synthetic: false, recordingId: "rec-1" })
+    expect(await h.recordings.askFor(6)).toMatchObject({ synthetic: true, recordingId: "rec-2" })
     expect(await h.recordings.askFor(7)).toBeNull()
     expect(await h.recordings.askFor(undefined)).toBeNull()
 

@@ -193,16 +193,51 @@ describe("SitePermissions", () => {
     })
   })
 
-  it("times out into a refusal the agent can relay", async () => {
+  it("times out into a refusal and removes the question card when the last waiter expires (F08)", async () => {
     jest.useFakeTimers()
-    const { permissions } = harness()
-    const pending = permissions.ensureAllowed("s", "https://f.example/", "act", 1_500)
-    const settled = pending.catch((error: unknown) => error)
-    await jest.advanceTimersByTimeAsync(600)
-    expect(await settled).toMatchObject({
-      code: "browser_site_permission_required",
-    })
-    jest.useRealTimers()
+    try {
+      const { permissions, asked } = harness()
+      const pending = permissions.ensureAllowed("s", "https://f.example/", "act", 1_500)
+      const settled = pending.catch((error: unknown) => error)
+      await jest.advanceTimersByTimeAsync(600)
+      expect(await settled).toMatchObject({
+        code: "browser_site_permission_required",
+      })
+      expect(await permissions.questions()).toEqual([])
+      // A late answer for the timed-out question must NOT grant permission.
+      await permissions.answer(asked[0]!.id, "always")
+      expect(await permissions.decisions()).toEqual({})
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it("keeps a shared question alive when one waiter times out until the last waiter ends (F08)", async () => {
+    jest.useFakeTimers()
+    try {
+      const { permissions, asked } = harness()
+      const shorter = permissions
+        .ensureAllowed("s", "https://shared.example/", "act", 1_500)
+        .catch((error: unknown) => error)
+      const longer = permissions
+        .ensureAllowed("s", "https://shared.example/next", "act", 3_000)
+        .catch((error: unknown) => error)
+      await jest.advanceTimersByTimeAsync(0)
+      expect(asked).toHaveLength(1)
+      // First waiter times out at +500ms: question must stay for the longer waiter.
+      await jest.advanceTimersByTimeAsync(600)
+      expect(await shorter).toMatchObject({ code: "browser_site_permission_required" })
+      expect(await permissions.questions()).toHaveLength(1)
+      // Second waiter times out at +2000ms: last waiter expired so question disappears.
+      await jest.advanceTimersByTimeAsync(2_000)
+      expect(await longer).toMatchObject({ code: "browser_site_permission_required" })
+      expect(await permissions.questions()).toEqual([])
+      // Late answer after expiry cannot change authorization.
+      await permissions.answer(asked[0]!.id, "once")
+      await expect(permissions.decisions()).resolves.toEqual({})
+    } finally {
+      jest.useRealTimers()
+    }
   })
 
   it("drops a conversation's questions when it ends", async () => {

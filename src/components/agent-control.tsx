@@ -40,6 +40,7 @@ export function AgentControl({
 }) {
   const sessions = useStoredValue(api, "session", AGENT_SESSIONS_KEY, parseStoredSessions)
   const [retrying, setRetrying] = useState<string | null>(null)
+  const [resuming, setResuming] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const held = Object.values(sessions)
     .filter((session) => (session.tabIds?.length ?? 0) > 0 || session.takeover)
@@ -55,6 +56,18 @@ export function AgentControl({
       setError(api.message("agentControlRetryFailed"))
     } finally {
       setRetrying(null)
+    }
+  }
+
+  const resume = async (id: string) => {
+    setResuming(id)
+    setError(null)
+    try {
+      await api.resumeAgentSession(id)
+    } catch {
+      setError(api.message("agentControlResumeFailed"))
+    } finally {
+      setResuming(null)
     }
   }
 
@@ -114,7 +127,29 @@ export function AgentControl({
                     {api.message("agentConversationTabs", [String(tabs)])}
                   </Button>
                 ) : null}
+                {session.takeover ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-6 shrink-0 px-2 text-[11px]"
+                    disabled={resuming === session.id}
+                    onClick={() => void resume(session.id)}
+                    data-testid={`agent-control-resume-${session.id}`}
+                  >
+                    {resuming === session.id
+                      ? api.message("agentControlResuming")
+                      : api.message("agentControlResume")}
+                  </Button>
+                ) : null}
               </div>
+              {session.takeover && tabs === 0 ? (
+                <p
+                  className="text-[10px] text-muted-foreground"
+                  data-testid={`agent-control-no-tabs-${session.id}`}
+                >
+                  {api.message("agentControlPausedNoTabs")}
+                </p>
+              ) : null}
               {once.length > 0 ? (
                 <p
                   className="truncate text-[10px] text-muted-foreground"

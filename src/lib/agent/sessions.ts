@@ -39,6 +39,11 @@ export interface AgentSession {
   /** Origins allowed for this session only ("allow once"). */
   onceOrigins: string[]
   /**
+   * Monotonic control generation incremented on Stop, Take over and Resume so
+   * a late Host Stop receipt cannot overwrite a resumed or re-paused session.
+   */
+  pauseVersion?: number
+  /**
    * What Cognia answered the person's last Stop: kept with the session, so the
    * bar and the panel can still say "paused here, not confirmed in Cognia"
    * after a reload or a worker restart. Cleared when the person resumes.

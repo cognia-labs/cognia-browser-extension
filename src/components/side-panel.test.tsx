@@ -553,6 +553,7 @@ function harness(overrides: Partial<Harness> = {}): Harness & { makeClient: neve
       retryHostStop: async (session) => {
         state.hostStopRetries.push(session)
       },
+      resumeAgentSession: async () => undefined,
       forgetSiteDecision: async (origin) => {
         state.forgottenDecisions.push(origin)
       },

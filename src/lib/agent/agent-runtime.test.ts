@@ -370,6 +370,7 @@ describe("createAgentRuntime", () => {
       await expect(
         h.runtime.control({ kind: "cognia-agent-control", session: "s1", action: "stop" }, 5)
       ).resolves.toBe(true)
+      await new Promise((resolve) => setTimeout(resolve, 0))
       expect(await h.runtime.sessions.get("s1")).toMatchObject({ takeover: true })
       expect(h.bars.slice(-2)).toEqual([
         {
@@ -398,6 +399,7 @@ describe("createAgentRuntime", () => {
     h.hostAnswers("failed")
     await h.seed([5])
     await h.runtime.control({ kind: "cognia-agent-control", session: "s1", action: "stop" }, 5)
+    await new Promise((resolve) => setTimeout(resolve, 0))
     expect((await h.runtime.sessions.get("s1"))?.hostStop).toEqual({
       outcome: "failed",
       at: expect.any(Number),
@@ -416,6 +418,7 @@ describe("createAgentRuntime", () => {
 
     h.hostAnswers("failed")
     await h.runtime.control({ kind: "cognia-agent-control", session: "s1", action: "stop" }, 5)
+    await new Promise((resolve) => setTimeout(resolve, 0))
     expect(h.bars.at(-1)!.state).toMatchObject({ notice: "agentBarStopUnconfirmed" })
 
     // Confirmed this time: the session says so and the bar loses its notice.
@@ -574,5 +577,38 @@ describe("createAgentRuntime", () => {
     expect(await h.runtime.sessions.get("s1")).toMatchObject({
       onceOrigins: ["https://a.test"],
     })
+  })
+
+  it("allows explicit panel Resume after single-tab takeover and even with 0 tabs (F01)", async () => {
+    const h = harness()
+    await h.seed([5])
+    h.tabs.set(5, {
+      id: 5,
+      windowId: 1,
+      url: "https://a.test/",
+      title: "",
+      status: "complete",
+      active: true,
+      groupId: 4,
+    })
+    await h.runtime.permissions.setDecision("https://a.test", "always")
+    await h.runtime.control({ kind: "cognia-agent-control", session: "s1", action: "takeover" }, 5)
+    await h.runtime.tabRemoved(5)
+    expect(await h.runtime.sessions.get("s1")).toMatchObject({ tabIds: [], takeover: true })
+    await expect(
+      h.runtime.control(
+        { kind: "cognia-agent-control", session: "s1", action: "resume" },
+        undefined,
+        { fromPanel: true }
+      )
+    ).resolves.toBe(true)
+    expect(await h.runtime.sessions.get("s1")).toMatchObject({ tabIds: [], takeover: false })
+    await expect(
+      h.runtime.control(
+        { kind: "cognia-agent-control", session: "s1", action: "resume" },
+        undefined,
+        { fromPanel: true }
+      )
+    ).resolves.toBe(false)
   })
 })

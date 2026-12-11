@@ -36,11 +36,14 @@ export interface AgentRuntimeDeps {
   sleep: (ms: number) => Promise<void>
   newId: () => string
   onQuestion: (question: SiteQuestion) => void
+  /** Called when pending site questions are removed (answered, timed out, cancelled or dropped). */
+  onQuestionsChange?: () => void
   /**
    * Cancel the Host task acting in this conversation (Stop on the bar), and
-   * say whether the Host confirmed it.
+   * say whether the Host confirmed it. `null` means the connection changed
+   * while waiting so the stale outcome should not be applied.
    */
-  cancelConversation: (sessionId: string) => Promise<HostCancelOutcome>
+  cancelConversation: (sessionId: string) => Promise<HostCancelOutcome | null>
   /** The request rules; a conversation's own end with it (ADR-0242). */
   networkRules?: NetworkRules
   /** The recordings; a conversation's end with it too. */
@@ -89,6 +92,7 @@ export function createAgentStores(deps: {
   now: () => number
   newId: () => string
   onQuestion: (question: SiteQuestion) => void
+  onQuestionsChange?: () => void
 }) {
   const { now } = deps
   const sessions = new SessionStore(deps.session)
@@ -98,6 +102,7 @@ export function createAgentStores(deps: {
     now,
     newId: deps.newId,
     onQuestion: deps.onQuestion,
+    ...(deps.onQuestionsChange ? { onQuestionsChange: deps.onQuestionsChange } : {}),
     hasOnce: async (sessionId, origin) =>
       ((await sessions.get(sessionId))?.onceOrigins ?? []).includes(origin),
     grantOnce: async (sessionId, origin) => {
@@ -157,16 +162,24 @@ export function createAgentRuntime(deps: AgentRuntimeDeps) {
 
   /**
    * Ask Cognia to stop the conversation's task, and keep its answer on the
-   * session. Never fails: no answer is an answer — "failed" — and the browser
-   * stays paused either way. A session forgotten meanwhile is not recreated.
+   * session — only if the session is still on the same pause version (neither
+   * resumed nor re-paused since Stop began) and the Host connection did not
+   * switch underneath it. Never fails: no answer is an answer — "failed" —
+   * and the browser stays paused either way.
    */
-  async function stopHostTask(sessionId: string): Promise<HostCancelOutcome> {
+  async function stopHostTask(
+    sessionId: string,
+    expectedPauseVersion: number
+  ): Promise<HostCancelOutcome | null> {
     const outcome = await deps
       .cancelConversation(sessionId)
       .catch((): HostCancelOutcome => "failed")
+    if (outcome === null) return null
     const change = await sessions.update((all) => {
       const current = all[sessionId]
-      if (!current) return { sessions: all, result: null }
+      if (!current || !current.takeover || (current.pauseVersion ?? 0) !== expectedPauseVersion) {
+        return { sessions: all, result: null }
+      }
       const updated = { ...current, hostStop: { outcome, at: now() } }
       return {
         sessions: { ...all, [sessionId]: updated },
@@ -198,10 +211,16 @@ export function createAgentRuntime(deps: AgentRuntimeDeps) {
   }
 
   /** Whether `tabId` belongs to the conversation the message names. */
-  async function owns(sessionId: string, tabId: number | undefined): Promise<AgentSession | null> {
-    if (tabId === undefined) return null
+  async function owns(
+    sessionId: string,
+    tabId: number | undefined,
+    fromPanel = false
+  ): Promise<AgentSession | null> {
     const current = await sessions.get(sessionId)
-    return current && current.tabIds.includes(tabId) ? current : null
+    if (!current) return null
+    if (fromPanel) return current
+    if (tabId === undefined) return null
+    return current.tabIds.includes(tabId) ? current : null
   }
 
   return {
@@ -216,7 +235,7 @@ export function createAgentRuntime(deps: AgentRuntimeDeps) {
     async retryHostStop(sessionId: string): Promise<HostCancelOutcome | null> {
       const current = await sessions.get(sessionId)
       if (!current?.takeover) return null
-      return stopHostTask(sessionId)
+      return stopHostTask(sessionId, current.pauseVersion ?? 0)
     },
 
     async execute(
@@ -269,11 +288,19 @@ export function createAgentRuntime(deps: AgentRuntimeDeps) {
       }
     },
 
-    /** The in-page bar's buttons. Answers whether the message was honoured. */
-    control(message: AgentControlMessage, senderTabId: number | undefined): Promise<boolean> {
+    /**
+     * The in-page bar's buttons (tab-scoped) or the side panel's explicit
+     * controls (`fromPanel: true`). Answers whether the message was honoured.
+     */
+    control(
+      message: AgentControlMessage,
+      senderTabId: number | undefined,
+      options?: { fromPanel?: boolean }
+    ): Promise<boolean> {
+      const fromPanel = options?.fromPanel === true
       let registeredPause = false
       let persistedPause = false
-      const verified = owns(message.session, senderTabId).then((current) => {
+      const verified = owns(message.session, senderTabId, fromPanel).then((current) => {
         if (current && message.action !== "resume") {
           registeredPause = true
           pauseRequests.set(current.id, (pauseRequests.get(current.id) ?? 0) + 1)
@@ -285,34 +312,56 @@ export function createAgentRuntime(deps: AgentRuntimeDeps) {
         }
         return current
       })
-      // Preserve click order through storage, bar painting and Stop cleanup.
-      // A newer Resume must not expose work to an older Stop's cleanup.
+      // Preserve click order through storage, bar painting and local Stop
+      // cleanup. A newer Resume must not expose work to an older Stop's local
+      // cleanup, while the remote Host Stop runs outside this queue so a hung
+      // Host never blocks local Stop completion or an explicit Resume.
       const run = (controls.get(message.session) ?? Promise.resolve())
         .then(async () => {
-          const current = await verified
+          const initial = await verified
+          if (!initial) return false
+          const current = await owns(message.session, senderTabId, fromPanel)
           if (!current) return false
           switch (message.action) {
             case "stop": {
-              const next = await sessions.updateSession(current.id, now(), (s) => ({
-                ...s,
-                takeover: true,
-              }))
+              const next = await sessions.update((all) => {
+                const live = all[current.id]
+                if (!live) return { sessions: all, result: null }
+                const { hostStop: _previous, ...rest } = live
+                const updated: AgentSession = {
+                  ...rest,
+                  takeover: true,
+                  pauseVersion: (live.pauseVersion ?? 0) + 1,
+                  lastActivityAt: now(),
+                }
+                return { sessions: { ...all, [current.id]: updated }, result: updated }
+              })
+              if (!next) return false
               persistedPause = true
               // Keep Resume available; delayed Host frames cannot restart a stopped turn.
               await paintBars(next, true)
               await permissions.dropQuestions(current.id)
               await dropRules(next)
-              // The browser is paused whatever the Host says; the session
-              // keeps Cognia's answer, and the bar says when it did not
-              // confirm that its task stopped too.
-              await stopHostTask(current.id)
+              // Ask Cognia to cancel asynchronously without blocking local
+              // pause completion or a subsequent Resume; late receipts check
+              // `pauseVersion` so they never overwrite a resumed control state.
+              void stopHostTask(current.id, next.pauseVersion ?? 0)
               return true
             }
             case "takeover": {
-              const next = await sessions.updateSession(current.id, now(), (s) => ({
-                ...s,
-                takeover: true,
-              }))
+              const next = await sessions.update((all) => {
+                const live = all[current.id]
+                if (!live) return { sessions: all, result: null }
+                const { hostStop: _previous, ...rest } = live
+                const updated: AgentSession = {
+                  ...rest,
+                  takeover: true,
+                  pauseVersion: (live.pauseVersion ?? 0) + 1,
+                  lastActivityAt: now(),
+                }
+                return { sessions: { ...all, [current.id]: updated }, result: updated }
+              })
+              if (!next) return false
               persistedPause = true
               // Nothing will act until the person resumes, so nothing should be
               // waiting on their answer either; and the pages are theirs again,
@@ -323,11 +372,22 @@ export function createAgentRuntime(deps: AgentRuntimeDeps) {
               return true
             }
             case "resume": {
-              // Handing control back closes what the last Stop was about.
-              const next = await sessions.updateSession(current.id, now(), (s) => {
-                const { hostStop: _answered, ...rest } = s
-                return { ...rest, takeover: false }
+              // Handing control back restores browser permission for future
+              // turns and closes what the last Stop was about; it never
+              // resurrects a cancelled Host task.
+              const next = await sessions.update((all) => {
+                const live = all[current.id]
+                if (!live || !live.takeover) return { sessions: all, result: null }
+                const { hostStop: _answered, ...rest } = live
+                const updated: AgentSession = {
+                  ...rest,
+                  takeover: false,
+                  pauseVersion: (live.pauseVersion ?? 0) + 1,
+                  lastActivityAt: now(),
+                }
+                return { sessions: { ...all, [current.id]: updated }, result: updated }
               })
+              if (!next) return false
               if (!pauseRequests.has(current.id)) pausing.delete(current.id)
               await paintBars(next, true)
               return true

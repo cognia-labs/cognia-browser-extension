@@ -174,6 +174,12 @@ export interface BrowserApi {
    * did not confirm. The worker keeps the answer on the session.
    */
   retryHostStop(sessionId: string): Promise<void>
+  /**
+   * Explicitly resume a paused conversation from the side panel. Restores
+   * browser control permission in the worker without restarting any cancelled
+   * Host task.
+   */
+  resumeAgentSession(sessionId: string): Promise<void>
 
   // ── Inspecting the page (element picker, bug context, design checks) ──
   //
