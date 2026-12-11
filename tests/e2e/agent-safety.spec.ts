@@ -295,3 +295,88 @@ test("rejects an unknown envelope version without a reconnect loop", async ({
   // No retry timer is asserted by the unit test; this catches Chrome rejecting
   // an illegal WebSocket.close code before the incompatible state is stored.
 })
+
+test("resumes a single-tab taken-over session from the side panel after reloading the tab (F01)", async ({
+  panel,
+  mockHost,
+  context,
+  serviceWorker,
+}) => {
+  const target = await context.newPage()
+  const url = mockHost.servePage(
+    "f01-reload",
+    "<button onclick=\"this.textContent='AfterResume'\">Initial</button>"
+  )
+  await target.goto(url)
+  const tabId = await tabIdOf(serviceWorker, url)
+  await pairThroughPanel(panel, mockHost.issueEnrollment())
+  await serviceWorker.evaluate(() =>
+    chrome.storage.local.set({ "cognia.preferences.v1": { agentMode: true } })
+  )
+  await expect.poll(() => mockHost.agentFrames().some((frame) => frame.t === "hello")).toBe(true)
+  mockHost.sendAgentFrame({
+    t: "welcome",
+    v: contract.envelopeVersion,
+    agentProfile: contract.agentProfile,
+    connectionId: "c",
+    driveAllowed: true,
+  })
+  mockHost.sendAgentFrame({
+    t: "op",
+    id: "snap-1",
+    op: "snapshot",
+    args: { session: "s-f01", startTabId: tabId },
+    deadlineMs: 30_000,
+  })
+  await panel.getByRole("button", { name: "Allow for this task", exact: true }).click()
+  await expect
+    .poll(() => mockHost.agentFrames().find((frame) => frame.id === "snap-1"))
+    .toMatchObject({ ok: true })
+
+  // Take over from the tab's bar, then reload the sole tab (in-page bar disappears).
+  await serviceWorker.evaluate(async (id) => {
+    await chrome.scripting.executeScript({
+      target: { tabId: id },
+      world: "ISOLATED",
+      func: () =>
+        chrome.runtime.sendMessage({
+          kind: "cognia-agent-control",
+          session: "s-f01",
+          action: "takeover",
+        }),
+    })
+  }, tabId)
+  await target.reload()
+  await expect(target.locator("#__cognia-acting-bar")).toHaveCount(0)
+
+  // Pause persists after reload: operations are still rejected.
+  mockHost.sendAgentFrame({
+    t: "op",
+    id: "blocked-eval",
+    op: "evaluate",
+    args: { session: "s-f01", expression: "1+1" },
+    deadlineMs: 5_000,
+  })
+  await expect
+    .poll(() => mockHost.agentFrames().find((frame) => frame.id === "blocked-eval"))
+    .toMatchObject({ ok: false, error: { code: "browser_user_takeover" } })
+
+  // Explicit Resume in the SidePanel restores browser permission reliably.
+  await panel.getByTestId("agent-control-resume-s-f01").click()
+  await expect(panel.getByTestId("agent-control-resume-s-f01")).toHaveCount(0)
+
+  mockHost.sendAgentFrame({
+    t: "op",
+    id: "after-resume",
+    op: "evaluate",
+    args: {
+      session: "s-f01",
+      expression: "document.querySelector('button').textContent='AfterResume'",
+    },
+    deadlineMs: 5_000,
+  })
+  await expect
+    .poll(() => mockHost.agentFrames().find((frame) => frame.id === "after-resume"))
+    .toMatchObject({ ok: true })
+  await expect(target.getByRole("button", { name: "AfterResume", exact: true })).toBeVisible()
+})

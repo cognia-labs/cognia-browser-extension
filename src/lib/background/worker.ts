@@ -648,17 +648,18 @@ export function createWorker(deps: WorkerDeps) {
     },
 
     /**
-     * An agent control message from either an owned tab's in-page bar or the
-     * extension's own side panel (`sender.url === panelUrl`, no tab).
+     * An agent control message from either the extension's own side panel
+     * (`sender.url === panelUrl`, whether hosted in Chrome's side panel or in a
+     * tab) or an owned tab's in-page bar (strictly tab-scoped).
      */
     onControlMessage(
       message: AgentControlMessage,
       sender: { tabId?: number; url?: string }
     ): Promise<boolean> {
-      if (sender.tabId !== undefined) return runtime.control(message, sender.tabId)
       if (sender.url?.split(/[?#]/)[0] === deps.panelUrl) {
         return runtime.control(message, undefined, { fromPanel: true })
       }
+      if (sender.tabId !== undefined) return runtime.control(message, sender.tabId)
       return Promise.resolve(false)
     },
 

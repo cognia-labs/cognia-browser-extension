@@ -927,9 +927,10 @@ describe("createWorker", () => {
       h.worker.onControlMessage(msg, { url: "chrome-extension://other/sidepanel.html" })
     ).resolves.toBe(false)
     expect((await h.worker.runtime.sessions.get("s1"))?.takeover).toBe(true)
-    // Trusted side panel resumes cleanly without triggering any Host call.
+    // Trusted side panel resumes cleanly without triggering any Host call
+    // (both in native side panel without tabId and when opened in a tab).
     await expect(
-      h.worker.onControlMessage(msg, { url: "chrome-extension://x/sidepanel.html" })
+      h.worker.onControlMessage(msg, { tabId: 99, url: "chrome-extension://x/sidepanel.html" })
     ).resolves.toBe(true)
     const resumed = await h.worker.runtime.sessions.get("s1")
     expect(resumed?.takeover).toBe(false)

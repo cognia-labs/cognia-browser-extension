@@ -1208,4 +1208,45 @@ test.describe("the floating toolbar", () => {
     await expect(host).toHaveAttribute("data-minimap", "hidden")
     await serviceWorker.evaluate((id) => chrome.tabs.setZoom(id, 1), tabId)
   })
+
+  test("clicking Text on Tab A's toolbar after capturing Tab B does not enable designMode on Tab B (U10)", async ({
+    panel,
+    mockHost,
+    context,
+    serviceWorker,
+  }) => {
+    const pageA = await context.newPage()
+    const urlA = mockHost.servePage("u10-a", "<title>Page A</title><p>Content A</p>")
+    await pageA.goto(urlA)
+    const tabA = await tabIdOf(serviceWorker, urlA)
+
+    const pageB = await context.newPage()
+    const urlB = mockHost.servePage("u10-b", "<title>Page B</title><p>Content B</p>")
+    await pageB.goto(urlB)
+    const tabB = await tabIdOf(serviceWorker, urlB)
+
+    await pairThroughPanel(panel, mockHost.issueEnrollment())
+    await requestCapture(serviceWorker, tabA, "auto")
+    await expect(panel.getByTestId("capture-preview")).toBeVisible()
+    await openView(panel, "inspect")
+    await panel.getByTestId("toolbar-toggle").click()
+    await expect(pageA.locator("#__cognia-toolbar")).toHaveCount(1)
+
+    // Capture Tab B while Tab A's floating toolbar is still visible.
+    await requestCapture(serviceWorker, tabB, "auto")
+    await expect(panel.getByTestId("capture-url")).toContainText("u10-b")
+
+    // Trigger Text on Tab A's toolbar directly via Tab A's isolated world.
+    await serviceWorker.evaluate(async (id) => {
+      await chrome.scripting.executeScript({
+        target: { tabId: id },
+        world: "ISOLATED",
+        func: () => chrome.runtime.sendMessage({ kind: "cognia-toolbar", action: "text" }),
+      })
+    }, tabA)
+
+    await expect(panel.getByTestId("submit-error")).toContainText("different page")
+    expect(await pageB.evaluate(() => document.designMode)).toBe("off")
+    expect(await pageA.evaluate(() => document.designMode)).toBe("off")
+  })
 })

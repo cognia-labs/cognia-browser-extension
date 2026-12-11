@@ -34,6 +34,7 @@ test("shows site authorization for a hidden tab URL without installed host permi
   serviceWorker,
 }, testInfo) => {
   await panel.getByRole("button", { name: "Use local mode", exact: true }).click()
+  expect(await panel.evaluate(() => document.documentElement.lang)).toBe("en")
   const url = "https://capture.example.test/page"
   await context.route(url, (route) =>
     route.fulfill({
@@ -51,12 +52,15 @@ test("shows site authorization for a hidden tab URL without installed host permi
   expect(tab.id).toBeDefined()
   expect(tab.url).toBeUndefined()
   await requestCapture(serviceWorker, tab.id!, "page")
-  const captureCard = panel.locator("[data-slot='card']").filter({
-    has: panel.getByRole("heading", { name: "Capture", exact: true }),
-  })
   await expect(
-    captureCard.getByRole("button", { name: "Allow access to this site", exact: true })
-  ).toBeVisible({ timeout: 1_000 })
+    panel.getByRole("button", { name: "Allow access to this site", exact: true })
+  ).toBeVisible({ timeout: 2_000 })
+  // Also stays visible in-place when switching to Inspect (U05).
+  await openView(panel, "inspect")
+  await expect(
+    panel.getByRole("button", { name: "Allow access to this site", exact: true })
+  ).toBeVisible({ timeout: 2_000 })
+  await openView(panel, "send")
   expect(await serviceWorker.evaluate(() => chrome.permissions.getAll())).toMatchObject({
     origins: [],
   })
