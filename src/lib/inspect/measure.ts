@@ -71,21 +71,23 @@ const round = (value: number) => Math.round(value * 100) / 100
 const right = (box: ElementBox) => box.x + box.width
 const bottom = (box: ElementBox) => box.y + box.height
 
+const EPS = 0.5
+
 function holds(outer: ElementBox, inner: ElementBox): boolean {
   return (
-    inner.x >= outer.x - 0.5 &&
-    inner.y >= outer.y - 0.5 &&
-    right(inner) <= right(outer) + 0.5 &&
-    bottom(inner) <= bottom(outer) + 0.5
+    inner.x >= outer.x - EPS &&
+    inner.y >= outer.y - EPS &&
+    right(inner) <= right(outer) + EPS &&
+    bottom(inner) <= bottom(outer) + EPS
   )
 }
 
 function insetsOf(outer: ElementBox, inner: ElementBox): Spacing {
   return {
-    top: round(inner.y - outer.y),
-    right: round(right(outer) - right(inner)),
-    bottom: round(bottom(outer) - bottom(inner)),
-    left: round(inner.x - outer.x),
+    top: Math.max(0, round(inner.y - outer.y)),
+    right: Math.max(0, round(right(outer) - right(inner))),
+    bottom: Math.max(0, round(bottom(outer) - bottom(inner))),
+    left: Math.max(0, round(inner.x - outer.x)),
   }
 }
 
@@ -99,18 +101,22 @@ export function measureBoxes(from: ElementBox, to: ElementBox): BoxMeasure {
     centerY: round(to.y + to.height / 2 - (from.y + from.height / 2)),
   }
   const same = [offsets.top, offsets.right, offsets.bottom, offsets.left].every(
-    (value) => Math.abs(value) < 0.5
+    (value) => Math.abs(value) <= EPS
   )
   if (same) return { relation: "same", offsets }
   if (holds(from, to)) return { relation: "inside", insets: insetsOf(from, to), offsets }
   if (holds(to, from)) return { relation: "contains", insets: insetsOf(to, from), offsets }
   const measure: BoxMeasure = { relation: "overlap", offsets }
-  if (to.x >= right(from)) measure.horizontal = { gap: round(to.x - right(from)), side: "right" }
-  else if (right(to) <= from.x)
-    measure.horizontal = { gap: round(from.x - right(to)), side: "left" }
-  if (to.y >= bottom(from)) measure.vertical = { gap: round(to.y - bottom(from)), side: "below" }
-  else if (bottom(to) <= from.y)
-    measure.vertical = { gap: round(from.y - bottom(to)), side: "above" }
+  // Match `same` and `holds` subpixel tolerance so touching siblings (gap: 0)
+  // under fractional layout / zoom do not misclassify as overlapping.
+  if (to.x >= right(from) - EPS)
+    measure.horizontal = { gap: Math.max(0, round(to.x - right(from))), side: "right" }
+  else if (right(to) <= from.x + EPS)
+    measure.horizontal = { gap: Math.max(0, round(from.x - right(to))), side: "left" }
+  if (to.y >= bottom(from) - EPS)
+    measure.vertical = { gap: Math.max(0, round(to.y - bottom(from))), side: "below" }
+  else if (bottom(to) <= from.y + EPS)
+    measure.vertical = { gap: Math.max(0, round(from.y - bottom(to))), side: "above" }
   if (measure.horizontal || measure.vertical) measure.relation = "apart"
   return measure
 }
@@ -137,8 +143,8 @@ export function measureGuides(
   measure: BoxMeasure
 ): MeasureGuide[] {
   const guides: MeasureGuide[] = []
-  const add = (x1: number, y1: number, x2: number, y2: number, length: number) => {
-    if (length >= 0.5) guides.push({ x1, y1, x2, y2, label: pixels(length) })
+  const add = (x1: number, y1: number, x2: number, y2: number, length: number, minLength = 0.5) => {
+    if (length >= minLength) guides.push({ x1, y1, x2, y2, label: pixels(length) })
   }
   if (measure.insets) {
     const [outer, inner] = measure.relation === "inside" ? [from, to] : [to, from]
@@ -156,10 +162,10 @@ export function measureGuides(
   const sharedX = [Math.max(from.x, to.x), Math.min(right(from), right(to))] as const
   const x = sharedX[0] <= sharedX[1] ? (sharedX[0] + sharedX[1]) / 2 : from.x + from.width / 2
   const { horizontal, vertical } = measure
-  if (horizontal?.side === "right") add(right(from), y, to.x, y, horizontal.gap)
-  if (horizontal?.side === "left") add(right(to), y, from.x, y, horizontal.gap)
-  if (vertical?.side === "below") add(x, bottom(from), x, to.y, vertical.gap)
-  if (vertical?.side === "above") add(x, bottom(to), x, from.y, vertical.gap)
+  if (horizontal?.side === "right") add(right(from), y, to.x, y, horizontal.gap, 0)
+  if (horizontal?.side === "left") add(right(to), y, from.x, y, horizontal.gap, 0)
+  if (vertical?.side === "below") add(x, bottom(from), x, to.y, vertical.gap, 0)
+  if (vertical?.side === "above") add(x, bottom(to), x, from.y, vertical.gap, 0)
   return guides
 }
 

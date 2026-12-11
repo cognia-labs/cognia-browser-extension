@@ -278,4 +278,112 @@ describe("toPlaywright", () => {
   it("names an unnamed secret by its place", () => {
     expect(secretName({ action: "fill", secret: true, at: 0 }, 2)).toBe("E2E_SECRET_3")
   })
+
+  it("distinguishes manual navigation after an ordinary click, same-URL reload, and click-triggered navigation (F06)", () => {
+    // 1) Ordinary non-navigating button click -> manual address bar navigation:
+    //    MUST emit `page.goto`, NOT a standalone `toHaveURL` assertion!
+    let manualSteps = appendStep([], {
+      action: "navigate",
+      url: "https://a.test/start",
+      navigation: "manual",
+      at: 0,
+    })
+    manualSteps = appendStep(manualSteps, click(100))
+    manualSteps = appendStep(manualSteps, {
+      action: "navigate",
+      url: "https://a.test/other",
+      navigation: "manual",
+      at: 1_500,
+    })
+    const manualCode = toPlaywright({
+      ...recording,
+      url: "https://a.test/start",
+      steps: manualSteps,
+    })
+    expect(manualCode).toContain(
+      '  await page.goto("https://a.test/start")\n' +
+        '  await page.getByRole("button", { name: "Save", exact: true }).click()\n' +
+        '  await page.goto("https://a.test/other")'
+    )
+    expect(manualCode).not.toContain("toHaveURL")
+
+    // 2) Same-URL reload MUST NOT be dropped: emits `await page.reload()`!
+    let reloadSteps = appendStep([], {
+      action: "navigate",
+      url: "https://a.test/start",
+      navigation: "reload",
+      at: 0,
+    })
+    reloadSteps = appendStep(reloadSteps, click(100))
+    reloadSteps = appendStep(reloadSteps, {
+      action: "navigate",
+      url: "https://a.test/start",
+      navigation: "reload",
+      at: 500,
+    })
+    const reloadCode = toPlaywright({
+      ...recording,
+      url: "https://a.test/start",
+      steps: reloadSteps,
+    })
+    expect(reloadCode).toContain(
+      '  await page.goto("https://a.test/start")\n' +
+        '  await page.getByRole("button", { name: "Save", exact: true }).click()\n' +
+        "  await page.reload()"
+    )
+
+    // 3) Genuine click-triggered navigation (link or referrer-carrying load)
+    //    keeps the click and asserts the final URL.
+    let linkSteps = appendStep([], { action: "navigate", url: "https://a.test/start", at: 0 })
+    linkSteps = appendStep(linkSteps, {
+      action: "click",
+      target: { locators: ['getByRole("link", { name: "Next", exact: true })'] },
+      navigable: true,
+      at: 100,
+    })
+    linkSteps = appendStep(linkSteps, {
+      action: "navigate",
+      url: "https://a.test/done",
+      navigation: "manual",
+      at: 300,
+    })
+    const linkCode = toPlaywright({ ...recording, url: "https://a.test/start", steps: linkSteps })
+    expect(linkCode).toContain(
+      '  await page.getByRole("link", { name: "Next", exact: true }).click()\n' +
+        '  await expect(page).toHaveURL("https://a.test/done")'
+    )
+
+    // 4) After a link click already caused a URL assertion, a subsequent
+    //    back_forward or manual navigation MUST emit `page.goto`, not a second `toHaveURL`!
+    const afterBack = appendStep(linkSteps, {
+      action: "navigate",
+      url: "https://a.test/start",
+      navigation: "back_forward",
+      at: 500,
+    })
+    const backCode = toPlaywright({ ...recording, url: "https://a.test/start", steps: afterBack })
+    expect(backCode).toContain(
+      '  await expect(page).toHaveURL("https://a.test/done")\n' +
+        '  await page.goto("https://a.test/start")'
+    )
+
+    // 5) A reload that redirects to another URL emits `page.reload()` + `toHaveURL`,
+    //    not a bare `toHaveURL` blamed on an earlier ordinary click.
+    let redirectReload = appendStep([], { action: "navigate", url: "https://a.test/dash", at: 0 })
+    redirectReload = appendStep(redirectReload, click(100))
+    redirectReload = appendStep(redirectReload, {
+      action: "navigate",
+      url: "https://a.test/login",
+      navigation: "reload",
+      at: 500,
+    })
+    const redirectCode = toPlaywright({
+      ...recording,
+      url: "https://a.test/dash",
+      steps: redirectReload,
+    })
+    expect(redirectCode).toContain(
+      '  await page.reload()\n  await expect(page).toHaveURL("https://a.test/login")'
+    )
+  })
 })

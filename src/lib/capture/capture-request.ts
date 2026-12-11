@@ -11,8 +11,15 @@
  * it and because the user reviews the result before anything is sent.
  */
 
-/** `chrome.storage.local` key holding the pending request. */
+/**
+ * Legacy `chrome.storage.local` key cleaned up on worker startup (U14).
+ * Active capture handoffs live exclusively in memory-only `chrome.storage.session`
+ * under {@link CAPTURE_HANDOFFS_KEY}.
+ */
 export const CAPTURE_REQUEST_KEY = "cognia.captureRequest.v1"
+
+/** `chrome.storage.session` key holding window-scoped pending capture handoffs (U09, U14). */
+export const CAPTURE_HANDOFFS_KEY = "cognia.captureHandoffs.v1"
 
 export const CAPTURE_MENU_IDS = {
   selection: "cognia-capture-selection",
@@ -63,7 +70,13 @@ export type CaptureRequestMode =
   "auto" | "selection" | "page" | "article" | "link" | "image" | "inspect"
 
 export interface CaptureRequest {
+  /** Unique id for this handoff, assigned by the worker on record. */
+  requestId?: string
+  /** Browser window where the gesture occurred, so only its side panel claims it. */
+  windowId?: number
   tabId: number
+  /** Tab URL at the moment of the gesture (memory-only; used to detect navigation). */
+  pageUrl?: string
   mode: CaptureRequestMode
   requestedAt: number
   /** The link right-clicked, for `link`. http(s) only. */
@@ -76,6 +89,20 @@ export interface CaptureRequest {
   quickAction?: QuickActionId
   /** Text typed after the omnibox keyword, as the instruction. */
   instruction?: string
+}
+
+export interface CaptureHandoffClaimMessage {
+  kind: "cognia-capture-claim"
+  windowId?: number
+}
+
+export function isCaptureHandoffClaimMessage(value: unknown): value is CaptureHandoffClaimMessage {
+  if (!value || typeof value !== "object") return false
+  const record = value as Record<string, unknown>
+  return (
+    record.kind === "cognia-capture-claim" &&
+    (record.windowId === undefined || typeof record.windowId === "number")
+  )
 }
 
 /** Whether a menu entry should be offered for a tab at all. */
@@ -189,6 +216,14 @@ export function parseCaptureRequest(value: unknown): CaptureRequest | null {
     mode: record.mode as CaptureRequestMode,
     requestedAt: record.requestedAt,
   }
+  if (typeof record.requestId === "string" && record.requestId) {
+    request.requestId = record.requestId
+  }
+  if (typeof record.windowId === "number" && Number.isInteger(record.windowId)) {
+    request.windowId = record.windowId
+  }
+  const pageUrl = webUrl(typeof record.pageUrl === "string" ? record.pageUrl : undefined)
+  if (pageUrl) request.pageUrl = pageUrl
   const linkUrl = webUrl(typeof record.linkUrl === "string" ? record.linkUrl : undefined)
   const srcUrl = webUrl(typeof record.srcUrl === "string" ? record.srcUrl : undefined)
   if (request.mode === "link" && !linkUrl) return null
@@ -215,4 +250,49 @@ export const CAPTURE_REQUEST_TTL_MS = 60_000
 
 export function isFreshCaptureRequest(request: CaptureRequest, now: number): boolean {
   return now - request.requestedAt < CAPTURE_REQUEST_TTL_MS && now >= request.requestedAt
+}
+
+/** Parse session-stored capture handoffs, dropping malformed and expired entries. */
+export function parseCaptureHandoffs(value: unknown, now: number): CaptureRequest[] {
+  if (!Array.isArray(value)) return []
+  return value
+    .map(parseCaptureRequest)
+    .filter((entry): entry is CaptureRequest => entry !== null && isFreshCaptureRequest(entry, now))
+}
+
+/**
+ * Add a capture handoff while pruning expired ones. Replaces any older
+ * unconsumed handoff for the same window, while leaving other windows intact.
+ */
+export function addCaptureHandoff(
+  existing: readonly CaptureRequest[],
+  next: CaptureRequest,
+  now: number
+): CaptureRequest[] {
+  const fresh = existing.filter((entry) => isFreshCaptureRequest(entry, now))
+  if (!isFreshCaptureRequest(next, now)) return fresh
+  const filtered =
+    next.windowId !== undefined
+      ? fresh.filter((entry) => entry.windowId !== next.windowId)
+      : fresh.filter((entry) => entry.windowId !== undefined)
+  return [...filtered, next]
+}
+
+/**
+ * Claim at most one fresh handoff for `windowId`, removing it atomically so no
+ * second panel or duplicate listener can consume the same handoff twice.
+ */
+export function claimCaptureHandoff(
+  existing: readonly CaptureRequest[],
+  windowId: number | undefined,
+  now: number
+): { claimed: CaptureRequest | null; remaining: CaptureRequest[] } {
+  const fresh = existing.filter((entry) => isFreshCaptureRequest(entry, now))
+  // Always prefer an exact window match over an unscoped fallback (U09).
+  let index = windowId !== undefined ? fresh.findIndex((entry) => entry.windowId === windowId) : -1
+  if (index < 0) index = fresh.findIndex((entry) => entry.windowId === undefined)
+  if (index < 0) return { claimed: null, remaining: fresh }
+  const claimed = fresh[index]!
+  const remaining = [...fresh.slice(0, index), ...fresh.slice(index + 1)]
+  return { claimed, remaining }
 }

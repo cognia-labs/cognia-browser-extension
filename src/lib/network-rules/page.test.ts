@@ -28,6 +28,7 @@ beforeEach(() => {
   realFetch.mockClear()
   window.fetch = realFetch as unknown as typeof fetch
   delete holder.__cogniaRuleGate
+  delete holder.__cogniaRuleSlotExplicit
   delete holder[`__cogniaRequestMocks${RULES_SLOT}`]
   delete holder.__cogniaRequestMocks
 })
@@ -85,5 +86,24 @@ describe("the rule gate", () => {
     expect((await fetch("https://shop.test/api/orders")).status).toBe(503)
     mainRequestMocks([])
     expect((await fetch("https://shop.test/api/orders")).status).toBe(503)
+  })
+
+  it("ignores a delayed document_start loader reply after explicit clear/delivery (F02)", async () => {
+    let resolveLoader!: (rules: RequestMock[]) => void
+    mainRuleGate()
+    load(
+      () =>
+        new Promise<RequestMock[]>((resolve) => {
+          resolveLoader = resolve
+        })
+    )
+    // Explicit empty delivery (as `chrome-network-rules.ts` runs on tab release) arrives first.
+    holder.__cogniaRuleSlotExplicit = true
+    mainRequestMocks([], false, RULES_SLOT)
+    // Late loader reply carrying old agent rules arrives afterwards and must be ignored.
+    resolveLoader([answer])
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(await (await fetch("https://shop.test/api/orders")).text()).toBe("real")
   })
 })

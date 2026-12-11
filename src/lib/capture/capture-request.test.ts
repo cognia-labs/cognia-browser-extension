@@ -3,10 +3,14 @@ import {
   CAPTURE_MENU_IDS,
   CAPTURE_REQUEST_TTL_MS,
   MAX_OMNIBOX_INSTRUCTION,
+  addCaptureHandoff,
   captureRequestForCommand,
   captureRequestForMenu,
   captureRequestForOmnibox,
+  claimCaptureHandoff,
+  isCaptureHandoffClaimMessage,
   isFreshCaptureRequest,
+  parseCaptureHandoffs,
   parseCaptureRequest,
   quickActionMenuId,
   shouldOfferCaptureMenu,
@@ -202,5 +206,62 @@ describe("parseCaptureRequest", () => {
       requestedAt: 2,
     })
     expect(parseCaptureRequest(null)).toBeNull()
+  })
+})
+
+describe("window-scoped capture handoffs (U09, U14)", () => {
+  it("isolates requests by window, prunes expired entries, and claims each request once", () => {
+    const expired = {
+      requestId: "old",
+      windowId: 1,
+      tabId: 1,
+      mode: "page" as const,
+      requestedAt: 1,
+    }
+    const w1 = {
+      requestId: "r1",
+      windowId: 1,
+      tabId: 10,
+      mode: "page" as const,
+      requestedAt: 100_000,
+    }
+    const w2 = {
+      requestId: "r2",
+      windowId: 2,
+      tabId: 20,
+      mode: "link" as const,
+      linkUrl: "https://b.test/",
+      requestedAt: 100_000,
+    }
+    const stored = addCaptureHandoff(addCaptureHandoff([expired], w1, 100_005), w2, 100_005)
+    expect(stored.map((r) => r.requestId)).toEqual(["r1", "r2"])
+    expect(parseCaptureHandoffs([expired, w1, { bogus: true }], 100_005)).toEqual([w1])
+
+    const first = claimCaptureHandoff(stored, 1, 100_010)
+    expect(first.claimed?.requestId).toBe("r1")
+    expect(first.remaining.map((r) => r.requestId)).toEqual(["r2"])
+
+    const dup = claimCaptureHandoff(first.remaining, 1, 100_010)
+    expect(dup.claimed).toBeNull()
+    expect(dup.remaining.map((r) => r.requestId)).toEqual(["r2"])
+
+    const second = claimCaptureHandoff(dup.remaining, 2, 100_010)
+    expect(second.claimed?.requestId).toBe("r2")
+    expect(second.remaining).toEqual([])
+
+    // Exact windowId match wins even when an earlier unscoped entry is present.
+    const unscoped = { requestId: "u0", tabId: 30, mode: "page" as const, requestedAt: 100_000 }
+    const exactWin = claimCaptureHandoff([unscoped, w1], 1, 100_010)
+    expect(exactWin.claimed?.requestId).toBe("r1")
+    expect(exactWin.remaining.map((r) => r.requestId)).toEqual(["u0"])
+  })
+
+  it("validates capture claim messages", () => {
+    expect(isCaptureHandoffClaimMessage({ kind: "cognia-capture-claim", windowId: 3 })).toBe(true)
+    expect(isCaptureHandoffClaimMessage({ kind: "cognia-capture-claim" })).toBe(true)
+    expect(isCaptureHandoffClaimMessage({ kind: "cognia-capture-claim", windowId: "3" })).toBe(
+      false
+    )
+    expect(isCaptureHandoffClaimMessage(null)).toBe(false)
   })
 })

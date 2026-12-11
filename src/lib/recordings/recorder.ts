@@ -18,7 +18,7 @@
  * sending nothing. The worker's answer either confirms it, and what it held
  * goes out in order, or discards it, and nothing was ever sent.
  */
-import type { RecordedStep } from "./model"
+import type { NavigationKind, RecordedStep } from "./model"
 import { isSecretField, locatorsFor } from "./locators"
 
 export interface RecorderLabels {
@@ -31,8 +31,8 @@ export interface RecorderLabels {
 
 export interface RecorderDeps {
   win: Window & typeof globalThis
-  send: (step: RecordedStep) => void
-  stop: () => void
+  send: (step: RecordedStep, meta?: { recordingId?: string; generation?: number }) => void
+  stop: (recordingId?: string) => void
   labels: RecorderLabels
   now?: () => number
   /**
@@ -46,11 +46,19 @@ export interface RecorderDeps {
   settleMs?: number
   /** Keep steps until {@link TestRecorderHandle.confirm} says the tab records. */
   held?: boolean
+  /** Which recording owns this recorder instance (for stale-event/cleanup checks). */
+  recordingId?: string
+  /** Monotonic worker generation for this tab's recording/load lifecycle. */
+  generation?: number
 }
 
 export interface TestRecorderHandle {
   /** Still waiting for the worker to say whether the tab records. */
   readonly held: boolean
+  /** Recording id currently bound to this handle, once confirmed or started directly. */
+  readonly recordingId: string | undefined
+  /** Generation bound to this handle, once confirmed or started directly. */
+  readonly generation: number | undefined
   /**
    * Take the recorder out. Answers the steps not sent yet — typing that had
    * not settled — so the worker can keep them in the recording it is ending.
@@ -61,14 +69,15 @@ export interface TestRecorderHandle {
    * the person's own steps, or in an agent's tab (`synthetic`) all of them.
    * Nothing for a recorder that is already live.
    */
-  confirm(synthetic: boolean): void
+  confirm(synthetic: boolean, meta?: { recordingId?: string; generation?: number }): void
   /** The tab does not record: take everything out, having sent nothing. */
   discard(): void
 }
 
 declare global {
   /** Left by `test-recorder.js` for the worker to start the recorder with. */
-  var __cogniaStartTestRecorder: ((synthetic: boolean) => boolean) | undefined
+  var __cogniaStartTestRecorder:
+    ((synthetic: boolean, recordingId?: string, generation?: number) => boolean) | undefined
 }
 
 export const BADGE_ID = "__cognia-recording-badge"
@@ -95,6 +104,25 @@ function actionable(element: Element): Element {
   )
 }
 
+function isNavigableControl(element: Element): boolean {
+  if (element instanceof HTMLAnchorElement && element.hasAttribute("href")) return true
+  if (element instanceof HTMLButtonElement && element.type === "submit" && element.form !== null)
+    return true
+  if (
+    element instanceof HTMLInputElement &&
+    (element.type === "submit" || element.type === "image")
+  )
+    return true
+  return false
+}
+
+function initialNavigationKind(win: Window & typeof globalThis): NavigationKind {
+  const entry = win.performance?.getEntriesByType?.("navigation")?.[0] as
+    { type?: string } | undefined
+  if (entry?.type === "reload") return "reload"
+  if (entry?.type === "back_forward") return "back_forward"
+  return win.document.referrer ? "triggered" : "manual"
+}
 function isField(element: Element): boolean {
   if (element instanceof HTMLTextAreaElement) return true
   if ((element as HTMLElement).isContentEditable) return true
@@ -110,7 +138,26 @@ export function installTestRecorder(deps: RecorderDeps): TestRecorderHandle {
   const { win } = deps
   const holder = win as unknown as Record<string, TestRecorderHandle | undefined>
   const existing = holder[MARK]
-  if (existing) return existing
+  if (existing) {
+    const incomingGen = deps.generation
+    const existingGen = existing.generation
+    // Never let an older/late navigation install clobber a newer live recorder.
+    if (incomingGen !== undefined && existingGen !== undefined && incomingGen < existingGen) {
+      return existing
+    }
+    // If a new recording replaced an older live one on the same document, tear
+    // down the stale recorder before installing the new one.
+    if (
+      deps.recordingId !== undefined &&
+      existing.recordingId !== undefined &&
+      existing.recordingId !== deps.recordingId &&
+      !existing.held
+    ) {
+      existing.stop()
+    } else {
+      return existing
+    }
+  }
   const doc = win.document
   const now = deps.now ?? (() => Date.now())
   const ownTrust = deps.trusted ?? ((event: Event) => event.isTrusted)
@@ -118,6 +165,8 @@ export function installTestRecorder(deps: RecorderDeps): TestRecorderHandle {
   const settleMs = deps.settleMs ?? 600
   let checking = false
   let held = deps.held === true
+  let recordingId = deps.recordingId
+  let generation = deps.generation
   /** In an agent's tab: every event is a step, the agent's included. */
   let everyEvent = false
   let ended = false
@@ -128,6 +177,14 @@ export function installTestRecorder(deps: RecorderDeps): TestRecorderHandle {
   const queue: { step: RecordedStep; trusted: boolean }[] = []
   /** Where steps go while the recorder is being taken out: back to the worker. */
   let collected: RecordedStep[] | null = null
+
+  const meta = () =>
+    recordingId !== undefined || generation !== undefined
+      ? {
+          ...(recordingId !== undefined ? { recordingId } : {}),
+          ...(generation !== undefined ? { generation } : {}),
+        }
+      : undefined
 
   const trusted = (event: Event) => everyEvent || ownTrust(event)
   const ours = (node: EventTarget | null) =>
@@ -144,7 +201,7 @@ export function installTestRecorder(deps: RecorderDeps): TestRecorderHandle {
     if (held) queue.push({ step: recorded, trusted: isTrusted })
     else if (!isTrusted && !everyEvent) return
     else if (collected) collected.push(recorded)
-    else deps.send(recorded)
+    else deps.send(recorded, meta())
   }
 
   const flushFill = (element: Element) => {
@@ -228,7 +285,14 @@ export function installTestRecorder(deps: RecorderDeps): TestRecorderHandle {
       return
     // A label clicks its control, which records itself.
     if (element instanceof HTMLLabelElement && element.control) return
-    step({ action: "click", target: locatorsFor(element) }, trusted(event))
+    step(
+      {
+        action: "click",
+        target: locatorsFor(element),
+        ...(isNavigableControl(element) ? { navigable: true } : {}),
+      },
+      trusted(event)
+    )
   }
 
   const onDoubleClick = (event: Event) => {
@@ -307,7 +371,7 @@ export function installTestRecorder(deps: RecorderDeps): TestRecorderHandle {
     if (win.location.href === lastUrl) return
     lastUrl = win.location.href
     flushAll()
-    step({ action: "navigate", url: lastUrl })
+    step({ action: "navigate", url: lastUrl, navigation: "spa" })
   }, 500)
 
   const onLeave = () => flushAll()
@@ -349,7 +413,7 @@ export function installTestRecorder(deps: RecorderDeps): TestRecorderHandle {
       // Only a person's click: a synthetic one is the page pressing our controls.
       if (!controlTrusted(event)) return
       flushAll()
-      deps.stop()
+      deps.stop(recordingId)
     })
     bar.append(dot, label, toggle, stopButton)
     root.append(style, bar)
@@ -376,7 +440,7 @@ export function installTestRecorder(deps: RecorderDeps): TestRecorderHandle {
   for (const [type, listener, options] of listeners) doc.addEventListener(type, listener, options)
   win.addEventListener("pagehide", onLeave)
 
-  step({ action: "navigate", url: lastUrl })
+  step({ action: "navigate", url: lastUrl, navigation: initialNavigationKind(win) })
   if (!held) show()
 
   const remove = () => {
@@ -395,6 +459,12 @@ export function installTestRecorder(deps: RecorderDeps): TestRecorderHandle {
     get held() {
       return held
     },
+    get recordingId() {
+      return recordingId
+    },
+    get generation() {
+      return generation
+    },
     stop() {
       if (ended) return []
       // A recorder still held has sent nothing; the person's steps it kept
@@ -407,11 +477,14 @@ export function installTestRecorder(deps: RecorderDeps): TestRecorderHandle {
       remove()
       return kept
     },
-    confirm(synthetic) {
+    confirm(synthetic, nextMeta) {
       if (ended || !held) return
+      if (nextMeta?.recordingId !== undefined) recordingId = nextMeta.recordingId
+      if (nextMeta?.generation !== undefined) generation = nextMeta.generation
       held = false
       everyEvent = synthetic
-      for (const entry of queue.splice(0)) if (entry.trusted || synthetic) deps.send(entry.step)
+      for (const entry of queue.splice(0))
+        if (entry.trusted || synthetic) deps.send(entry.step, meta())
       if (synthetic) for (const entry of pending.values()) entry.trusted = true
       show()
     },
@@ -428,8 +501,21 @@ export function installTestRecorder(deps: RecorderDeps): TestRecorderHandle {
 /**
  * Called by the worker in the page's isolated world, to end a recording
  * there. Answers what the recorder had not sent, for the worker to keep.
+ * When `expectedRecordingId` is given, only a recorder owned by that recording
+ * is stopped so a late cleanup cannot tear down a newer recording.
  */
-export function stopTestRecorder(): RecordedStep[] {
-  const holder = globalThis as unknown as Record<string, { stop(): RecordedStep[] } | undefined>
-  return holder.__cogniaTestRecorder?.stop() ?? []
+export function stopTestRecorder(expectedRecordingId?: string | null): RecordedStep[] {
+  const holder = globalThis as unknown as Record<
+    string,
+    { stop(): RecordedStep[]; recordingId?: string; held?: boolean } | undefined
+  >
+  const current = holder.__cogniaTestRecorder
+  if (!current) return []
+  // When targeting a specific recording (e.g. stale `tabLoaded` cleanup — F05),
+  // never stop a different recording OR an unconfirmed `document_start` held
+  // recorder whose `recordingId` has not yet been bound.
+  if (expectedRecordingId && current.recordingId !== expectedRecordingId) {
+    return []
+  }
+  return current.stop()
 }

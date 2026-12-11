@@ -302,6 +302,21 @@ describe("installTestRecorder", () => {
       handle.confirm(false)
       expect(steps).toEqual([])
     })
+
+    it("does not let a stale expectedRecordingId cleanup destroy a newly installed held recorder (F05)", () => {
+      page(`<button>Act now</button>`)
+      const { steps, handle } = held()
+      personClick(document.querySelector("button")!)
+      // Stale cleanup targeting "rec-old" must leave this unconfirmed held recorder intact!
+      expect(stopTestRecorder("rec-old")).toEqual([])
+      expect(handle.held).toBe(true)
+      handle.confirm(false, { recordingId: "rec-new", generation: 5 })
+      expect(steps.map((step) => step.action)).toEqual(["navigate", "click"])
+      expect(stopTestRecorder("rec-old")).toEqual([])
+      expect(document.getElementById(BADGE_ID)).not.toBeNull()
+      stopTestRecorder("rec-new")
+      expect(document.getElementById(BADGE_ID)).toBeNull()
+    })
   })
 
   it("ignores what the page does itself, and stops cleanly", () => {

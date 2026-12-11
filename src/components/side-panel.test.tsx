@@ -15,7 +15,12 @@ import type { DevSnapshot } from "@ext/src/lib/inspect/dev-report"
 import type { ElementDescription } from "@ext/src/lib/inspect/element-context"
 import { measureBoxes, type MeasureResult } from "@ext/src/lib/inspect/measure"
 import { SESSION_KEYS, STORAGE_KEYS } from "@ext/src/lib/browser-api"
-import { CAPTURE_REQUEST_KEY } from "@ext/src/lib/capture/capture-request"
+import {
+  CAPTURE_HANDOFFS_KEY,
+  CAPTURE_REQUEST_KEY,
+  claimCaptureHandoff,
+  parseCaptureHandoffs,
+} from "@ext/src/lib/capture/capture-request"
 import { SidePanel } from "./side-panel"
 
 const CAPABILITY: BrowserCompanionCapabilityV1 = {
@@ -208,6 +213,7 @@ const DESCRIPTION: ElementDescription = {
 
 function harness(overrides: Partial<Harness> = {}): Harness & { makeClient: never } {
   const store = new Map<string, unknown>(overrides.store ?? [])
+  const lastTabUrls = new Map<number, string>()
   const state: Harness = {
     submitAttempts: [],
     submitted: [],
@@ -416,31 +422,48 @@ function harness(overrides: Partial<Harness> = {}): Harness & { makeClient: neve
     // api wrote to another.
     store,
     api: {
-      activeTab: async () => ({
-        id: 1,
-        url: "https://example.com/a?x=1",
-        title: "A page",
-        windowId: 1,
-      }),
-      tabById: async (id) => ({
-        id,
-        url: `https://example.com/tab-${id}`,
-        title: `Tab ${id}`,
-        windowId: 1,
-      }),
-      capturePage: async () => ({
-        title: "A page",
-        url: "https://example.com/a?x=1",
-        selection: {
-          text: "the selected sentence",
-          markdown: "the selected sentence",
-        },
-        readableText: null,
-        readableCharacterCount: 0,
-        article: null,
-        metadata: {},
-        isPdf: false,
-      }),
+      activeTab: async () => {
+        const tab = {
+          id: 1,
+          url: "https://example.com/a?x=1",
+          title: "A page",
+          windowId: 1,
+        }
+        lastTabUrls.set(tab.id, tab.url)
+        return tab
+      },
+      tabById: async (id) => {
+        const knownUrl = lastTabUrls.get(id)
+        const tab = {
+          id,
+          url: knownUrl ?? `https://example.com/tab-${id}`,
+          title: knownUrl ? "A page" : `Tab ${id}`,
+          windowId: 1,
+        }
+        lastTabUrls.set(tab.id, tab.url)
+        return tab
+      },
+      capturePage: async (tabId) => {
+        const listed = (await state.api.listTabs()).find((tab) => tab.id === tabId)
+        const url =
+          lastTabUrls.get(tabId) ??
+          listed?.url ??
+          (tabId === 1 ? "https://example.com/a?x=1" : `https://example.com/tab-${tabId}`)
+        return {
+          title: "A page",
+          url,
+          documentId: `doc-${tabId}`,
+          selection: {
+            text: "the selected sentence",
+            markdown: "the selected sentence",
+          },
+          readableText: null,
+          readableCharacterCount: 0,
+          article: null,
+          metadata: {},
+          isPdf: false,
+        }
+      },
       captureTranscript: async () => ({
         status: "unavailable",
         reason: "not_a_video",
@@ -547,12 +570,22 @@ function harness(overrides: Partial<Harness> = {}): Harness & { makeClient: neve
           },
         }
       },
+      claimCaptureRequest: async () => {
+        const current = parseCaptureHandoffs(state.sessionStore.get(CAPTURE_HANDOFFS_KEY), 1_000)
+        const { claimed, remaining } = claimCaptureHandoff(current, 1, 1_000)
+        if (claimed) {
+          if (remaining.length === 0) state.sessionStore.delete(CAPTURE_HANDOFFS_KEY)
+          else state.sessionStore.set(CAPTURE_HANDOFFS_KEY, remaining)
+        }
+        return claimed
+      },
       answerSiteQuestion: async (id, answer) => {
         state.siteAnswers.push([id, answer])
       },
       retryHostStop: async (session) => {
         state.hostStopRetries.push(session)
       },
+      resumeAgentSession: async () => undefined,
       forgetSiteDecision: async (origin) => {
         state.forgottenDecisions.push(origin)
       },
@@ -1196,9 +1229,11 @@ describe("SidePanel capture and settings", () => {
     const state = harness({ store: new Map([[STORAGE_KEYS.localMode, true]]) as never })
     const tab = { id: 1, url: "https://example.com/a", title: "A page", windowId: 1 }
     state.api.activeTab = async () => (state.granted.has("tabs") ? tab : null)
+    state.api.tabById = async () => tab
     const read = state.api.capturePage
     state.api.capturePage = async (...args) => ({
       ...(await read(...args)),
+      url: tab.url,
       readableText: "the whole page",
       readableCharacterCount: 14,
     })
@@ -1942,10 +1977,13 @@ describe("SidePanel capture and settings", () => {
     // rendered as a tab, the panel itself. Re-querying the active tab throws
     // away the only record of what the user pointed at.
     const state = harness({
-      store: new Map<string, unknown>([
-        [STORAGE_KEYS.pairing, PAIRING],
-        [CAPTURE_REQUEST_KEY, { tabId: 42, mode: "selection", requestedAt: 1_000 }],
-      ]) as never,
+      store: new Map<string, unknown>([[STORAGE_KEYS.pairing, PAIRING]]) as never,
+      sessionStore: new Map<string, unknown>([
+        [
+          CAPTURE_HANDOFFS_KEY,
+          [{ requestId: "r-42", windowId: 1, tabId: 42, mode: "selection", requestedAt: 1_000 }],
+        ],
+      ]),
       api: {
         activeTab: async () => ({
           id: 1,
@@ -1959,15 +1997,19 @@ describe("SidePanel capture and settings", () => {
     expect(await screen.findByTestId("capture-url")).toHaveTextContent("https://example.com/tab-42")
     // And consumed, so reopening the panel does not re-read a page nobody
     // asked about a second time.
-    await waitFor(() => expect(state.store.get(CAPTURE_REQUEST_KEY)).toBeUndefined())
+    await waitFor(() => expect(state.sessionStore.get(CAPTURE_HANDOFFS_KEY)).toBeUndefined())
+    expect(state.store.get(CAPTURE_REQUEST_KEY)).toBeUndefined()
   })
 
   it("says so when the recorded tab has closed", async () => {
     const state = harness({
-      store: new Map<string, unknown>([
-        [STORAGE_KEYS.pairing, PAIRING],
-        [CAPTURE_REQUEST_KEY, { tabId: 42, mode: "page", requestedAt: 1_000 }],
-      ]) as never,
+      store: new Map<string, unknown>([[STORAGE_KEYS.pairing, PAIRING]]) as never,
+      sessionStore: new Map<string, unknown>([
+        [
+          CAPTURE_HANDOFFS_KEY,
+          [{ requestId: "r-closed", windowId: 1, tabId: 42, mode: "page", requestedAt: 1_000 }],
+        ],
+      ]),
       api: { tabById: async () => null } as never,
     })
     renderPanel(state)
@@ -2127,14 +2169,18 @@ describe("SidePanel resilience", () => {
     renderPanel(state)
     await screen.findByTestId("capture-empty")
 
-    await state.api.write(CAPTURE_REQUEST_KEY, {
-      tabId: 7,
-      mode: "selection",
-      requestedAt: 1_000,
-    })
+    await state.api.writeSession(CAPTURE_HANDOFFS_KEY, [
+      {
+        requestId: "r-7",
+        windowId: 1,
+        tabId: 7,
+        mode: "selection",
+        requestedAt: 1_000,
+      },
+    ])
 
     expect(await screen.findByTestId("capture-url")).toHaveTextContent("https://example.com/tab-7")
-    await waitFor(() => expect(state.store.get(CAPTURE_REQUEST_KEY)).toBeUndefined())
+    await waitFor(() => expect(state.sessionStore.get(CAPTURE_HANDOFFS_KEY)).toBeUndefined())
   })
 
   it("stops listening for capture requests once it is gone", async () => {
@@ -2143,9 +2189,9 @@ describe("SidePanel resilience", () => {
     })
     const view = renderPanel(state)
     await screen.findByTestId("capture-empty")
-    expect(state.storageListeners.get(CAPTURE_REQUEST_KEY)?.size).toBe(1)
+    expect(state.sessionListeners.get(CAPTURE_HANDOFFS_KEY)?.size).toBe(1)
     view.unmount()
-    expect(state.storageListeners.get(CAPTURE_REQUEST_KEY)?.size ?? 0).toBe(0)
+    expect(state.sessionListeners.get(CAPTURE_HANDOFFS_KEY)?.size ?? 0).toBe(0)
   })
 
   it("keeps the capture when the appearance changes", async () => {
@@ -2183,7 +2229,7 @@ describe("SidePanel resilience", () => {
       api: {
         capturePage: async () => ({
           title: "A page",
-          url: "https://example.com/a",
+          url: "https://example.com/a?x=1",
           // Three bytes of ASCII, then an emoji: a five-byte ceiling lands
           // inside the surrogate pair.
           selection: { text: "abc😀def", markdown: "abc😀def" },
@@ -2261,11 +2307,22 @@ describe("SidePanel — ADR-0228", () => {
   }
 
   function paired(overrides: Partial<Harness> = {}) {
-    return harness({
+    const h = harness({
       store: new Map([[STORAGE_KEYS.pairing, PAIRING]]) as never,
       ...overrides,
-      api: { capturePage: async () => RICH_CAPTURE, ...overrides.api } as never,
     })
+    if (!overrides.api?.capturePage) {
+      const baseCapture = h.api.capturePage
+      h.api.capturePage = async (tabId, opts) => {
+        const base = await baseCapture(tabId, opts)
+        return {
+          ...RICH_CAPTURE,
+          url: base.url,
+          documentId: `doc-${tabId}`,
+        }
+      }
+    }
+    return h
   }
 
   async function captureAndAsk(
@@ -2422,19 +2479,23 @@ describe("SidePanel — ADR-0228", () => {
 
   it("acts on a quick action and a right-clicked link recorded by the worker", async () => {
     const state = paired({
-      store: new Map<string, unknown>([
-        [STORAGE_KEYS.pairing, PAIRING],
+      store: new Map<string, unknown>([[STORAGE_KEYS.pairing, PAIRING]]) as never,
+      sessionStore: new Map<string, unknown>([
         [
-          CAPTURE_REQUEST_KEY,
-          {
-            tabId: 4,
-            mode: "link",
-            requestedAt: 990,
-            linkUrl: "https://b.test/x",
-            quickAction: "summarize",
-          },
+          CAPTURE_HANDOFFS_KEY,
+          [
+            {
+              requestId: "r-link",
+              windowId: 1,
+              tabId: 4,
+              mode: "link",
+              requestedAt: 990,
+              linkUrl: "https://b.test/x",
+              quickAction: "summarize",
+            },
+          ],
         ],
-      ]) as never,
+      ]),
     })
     renderPanel(state, FEATURED)
     await screen.findByTestId("capture-link")
@@ -2683,10 +2744,13 @@ describe("SidePanel — ADR-0228", () => {
 
     it("starts the picker on the tab the context menu named", async () => {
       const state = paired({
-        store: new Map<string, unknown>([
-          [STORAGE_KEYS.pairing, PAIRING],
-          [CAPTURE_REQUEST_KEY, { tabId: 4, mode: "inspect", requestedAt: 990 }],
-        ]) as never,
+        store: new Map<string, unknown>([[STORAGE_KEYS.pairing, PAIRING]]) as never,
+        sessionStore: new Map<string, unknown>([
+          [
+            CAPTURE_HANDOFFS_KEY,
+            [{ requestId: "r-inspect", windowId: 1, tabId: 4, mode: "inspect", requestedAt: 990 }],
+          ],
+        ]),
       })
       renderPanel(state, FEATURED)
       expect(await screen.findByTestId("pick-0")).toBeInTheDocument()
@@ -2915,7 +2979,7 @@ describe("SidePanel — ADR-0228", () => {
           reader.readAsText(blobs[0]!)
         })
         expect(text).toContain("Tighten this")
-        expect(text).toContain("https://example.com/tab-1")
+        expect(text).toContain("https://example.com/a")
         expect(text).toContain("## Picked elements (1)")
         await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledWith("blob:cognia/1"))
       } finally {
@@ -3388,7 +3452,7 @@ describe("SidePanel — ADR-0228", () => {
       await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1))
       const text = (writeText.mock.calls[0] as unknown as [string])[0]
       expect(
-        text.startsWith("# A page\n\nhttps://example.com/tab-1\n\ninspectDefaultInstruction")
+        text.startsWith("# A page\n\nhttps://example.com/a\n\ninspectDefaultInstruction")
       ).toBe(true)
       expect(text).toContain("## Picked elements (1)")
       expect(await screen.findByRole("button", { name: "copyContextDone" })).toBeInTheDocument()
@@ -3657,6 +3721,13 @@ describe("SidePanel — ADR-0228", () => {
       const tab = { id: 1, url, title: "A page", windowId: 1 }
       state.api.activeTab = async () => ({ ...tab })
       state.api.tabById = async (id) => (id === 1 ? { ...tab } : null)
+      const prevCapture = state.api.capturePage
+      state.api.capturePage = async (tabId, opts) => {
+        const base = await prevCapture(tabId, opts)
+        if (tabId === 1) return { ...base, url: tab.url }
+        const listed = (await state.api.listTabs()).find((entry) => entry.id === tabId)
+        return listed ? { ...base, url: listed.url } : base
+      }
       return (next: string) => {
         tab.url = next
       }
@@ -3711,7 +3782,14 @@ describe("SidePanel — ADR-0228", () => {
       fireEvent.click(screen.getByTestId("submit"))
       await waitFor(() => expect(state.submitAttempts).toHaveLength(1))
       const stored = state.store.get(STORAGE_KEYS.pendingSubmission) as Record<string, unknown>
-      expect(Object.keys(stored).sort()).toEqual(["digest", "savedAt", "submissionId"])
+      expect(Object.keys(stored).sort()).toEqual([
+        "attemptKey",
+        "digest",
+        "owner",
+        "receipt",
+        "savedAt",
+        "submissionId",
+      ])
       const persisted = JSON.stringify(stored)
       expect(persisted).not.toContain("secret plan")
       expect(persisted).not.toContain("example.com")
@@ -3738,7 +3816,11 @@ describe("SidePanel — ADR-0228", () => {
       fireEvent.click(screen.getByTestId("submit"))
       await waitFor(() => expect(screen.getByTestId("submit")).toBeDisabled())
 
-      state.api.capturePage = async () => ({ ...RICH_CAPTURE, title: "B page" })
+      state.api.capturePage = async () => ({
+        ...RICH_CAPTURE,
+        title: "B page",
+        url: "https://example.com/a?x=1",
+      })
       fireEvent.click(screen.getByTestId("capture-now"))
       await screen.findByText("B page")
       fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Ask about B" } })
@@ -3832,14 +3914,24 @@ describe("SidePanel — ADR-0228", () => {
             finishA = resolve
             failA = reject
           })
-        return Promise.resolve({ ...RICH_CAPTURE, title: "B page" })
+        return Promise.resolve({
+          ...RICH_CAPTURE,
+          title: "B page",
+          url: "https://example.com/a?x=1",
+        })
       }
       renderPanel(state, FEATURED)
       fireEvent.click(await screen.findByTestId("capture-now"))
       await waitFor(() => expect(calls).toBe(1))
       fireEvent.click(screen.getByTestId("capture-whole-page"))
       await screen.findByText("B page")
-      await act(async () => finishA({ ...RICH_CAPTURE, title: "A page, late" }))
+      await act(async () =>
+        finishA({
+          ...RICH_CAPTURE,
+          title: "A page, late",
+          url: "https://example.com/a?x=1",
+        })
+      )
       expect(screen.queryByText("A page, late")).toBeNull()
       expect(screen.getByText("B page")).toBeInTheDocument()
 
@@ -3927,6 +4019,1017 @@ describe("SidePanel — ADR-0228", () => {
       fireEvent.click(screen.getByTestId("attach-markup"))
       await waitFor(() => expect(screen.getByTestId("attach-markup")).toBeEnabled())
       expect(screen.queryByTestId("annotate-surface")).toBeNull()
+    })
+  })
+
+  describe("Stage 2 — Send & receipt lifecycle (U02, U03, U11, U06)", () => {
+    it("U02: switching to local mode during pending write issues 0 Host calls and preserves draft", async () => {
+      let releaseWrite!: () => void
+      const writeHeld = new Promise<void>((resolve) => {
+        releaseWrite = resolve
+      })
+      const base = harness({
+        store: new Map([[STORAGE_KEYS.pairing, PAIRING]]) as never,
+      })
+      const origWrite = base.api.write
+      base.api.write = async (key, value) => {
+        if (key === STORAGE_KEYS.pendingSubmission) await writeHeld
+        await origWrite(key, value)
+      }
+      renderPanel(base)
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Keep my draft" } })
+      fireEvent.click(screen.getByTestId("submit"))
+      await waitFor(() => expect(screen.getByTestId("submit")).toBeDisabled())
+
+      // Switch to local mode while pending write is still blocked.
+      fireEvent.click(screen.getByTestId("settings-toggle"))
+      fireEvent.click(await screen.findByRole("button", { name: "useLocalMode" }))
+      await screen.findByTestId("panel-local")
+
+      // Release the blocked pending write: 0 Host submit calls and draft stays intact!
+      releaseWrite()
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      })
+      expect(base.submitAttempts).toHaveLength(0)
+      expect(screen.getByTestId("capture-preview")).toBeInTheDocument()
+      // Reconnect to Host: the unsent instruction must STILL be intact!
+      fireEvent.click(screen.getByRole("button", { name: "connectHost" }))
+      expect(await screen.findByTestId("instruction")).toHaveValue("Keep my draft")
+    })
+
+    it("U02: late submit receipt after switching to local mode does not clear local draft", async () => {
+      let resolveSubmit!: (value: unknown) => void
+      const state = harness({
+        store: new Map([[STORAGE_KEYS.pairing, PAIRING]]) as never,
+      })
+      const baseFactory = clientFactory(state, CAPABILITY)
+      render(
+        <SidePanel
+          api={state.api}
+          now={() => 1_000}
+          makeClient={() =>
+            ({
+              ...baseFactory(),
+              submit: async (request: unknown) => {
+                state.submitAttempts.push(request)
+                return new Promise<unknown>((resolve) => {
+                  resolveSubmit = resolve
+                })
+              },
+            }) as never
+          }
+        />
+      )
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Draft stays" } })
+      fireEvent.click(screen.getByTestId("submit"))
+      await waitFor(() => expect(state.submitAttempts).toHaveLength(1))
+
+      // Switch to local mode while submit is in flight.
+      fireEvent.click(screen.getByTestId("settings-toggle"))
+      fireEvent.click(await screen.findByRole("button", { name: "useLocalMode" }))
+      await screen.findByTestId("panel-local")
+
+      // Late accepted receipt arrives — must NOT clear the local-mode draft.
+      resolveSubmit({
+        submissionId: (state.submitAttempts[0] as { submissionId: string }).submissionId,
+        sessionId: "session-1",
+        acceptedAt: 1,
+        status: "queued",
+        deepLink: "cognia://session/session-1",
+      })
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      })
+      expect(screen.getByTestId("capture-preview")).toBeInTheDocument()
+      fireEvent.click(screen.getByRole("button", { name: "connectHost" }))
+      expect(await screen.findByTestId("instruction")).toHaveValue("Draft stays")
+    })
+
+    it("U03: advances idempotency key after host_unavailable across panel reopen, and reuses redrive key on lost redrive response", async () => {
+      const state = harness({
+        store: new Map([[STORAGE_KEYS.pairing, PAIRING]]) as never,
+        submitStatus: "host_unavailable",
+      })
+      const first = renderPanel(state)
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Go" } })
+      fireEvent.click(screen.getByTestId("submit"))
+      await screen.findByTestId("submit-stalled")
+
+      const subId = (state.submitAttempts[0] as { submissionId: string }).submissionId
+      expect(state.store.get(STORAGE_KEYS.pendingSubmission)).toMatchObject({
+        submissionId: subId,
+        attemptKey: subId,
+        receipt: "host_unavailable",
+      })
+      expect(state.submitOptions[0]).toBeUndefined()
+
+      // Close and reopen SidePanel; redrive attempt's response is lost.
+      first.unmount()
+      state.submitStatus = "queued"
+      state.submitError = new Error("response lost during redrive")
+      const second = renderPanel(state)
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Go" } })
+      fireEvent.click(screen.getByTestId("submit"))
+      await waitFor(() => expect(state.submitAttempts).toHaveLength(2))
+
+      const redriveKey = state.submitOptions[1]?.idempotencyKey
+      expect((state.submitAttempts[1] as { submissionId: string }).submissionId).toBe(subId)
+      expect(redriveKey).toMatch(/^[0-9a-f-]{36}$/)
+      expect(redriveKey).not.toBe(subId)
+      expect(state.store.get(STORAGE_KEYS.pendingSubmission)).toMatchObject({
+        submissionId: subId,
+        attemptKey: redriveKey,
+        receipt: "unknown",
+      })
+
+      // Close and reopen again after lost redrive response: MUST reuse `redriveKey`!
+      second.unmount()
+      state.submitError = undefined
+      renderPanel(state)
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Go" } })
+      fireEvent.click(screen.getByTestId("submit"))
+      await waitFor(() => expect(state.submitAttempts).toHaveLength(3))
+
+      expect((state.submitAttempts[2] as { submissionId: string }).submissionId).toBe(subId)
+      expect(state.submitOptions[2]?.idempotencyKey).toBe(redriveKey)
+      await waitFor(() => expect(state.store.has(STORAGE_KEYS.pendingSubmission)).toBe(false))
+    })
+
+    it("U03: reconciles a legacy pending record via Host status and redrives when stalled", async () => {
+      const state = harness({
+        store: new Map([[STORAGE_KEYS.pairing, PAIRING]]) as never,
+      })
+      // First run with submitError just to get the exact digest for this capture+instruction.
+      state.submitError = new Error("lost")
+      const first = renderPanel(state)
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Go" } })
+      fireEvent.click(screen.getByTestId("submit"))
+      await waitFor(() => expect(state.submitAttempts).toHaveLength(1))
+      const saved = state.store.get(STORAGE_KEYS.pendingSubmission) as {
+        digest: string
+        submissionId: string
+        savedAt: number
+      }
+      first.unmount()
+
+      // Overwrite storage with a legacy 3-field record (no attemptKey, no receipt).
+      state.store.set(STORAGE_KEYS.pendingSubmission, {
+        digest: saved.digest,
+        submissionId: saved.submissionId,
+        savedAt: saved.savedAt,
+      })
+      state.submitError = undefined
+      state.submitStatus = "queued"
+      const baseFactory = clientFactory(state, CAPABILITY)
+      render(
+        <SidePanel
+          api={state.api}
+          now={() => 1_000}
+          makeClient={() =>
+            ({
+              ...baseFactory(),
+              get: async (id: string) => ({
+                submissionId: id,
+                sessionId: "session-1",
+                status: "host_unavailable" as const,
+                updatedAt: 2,
+                deepLink: "cognia://session/session-1",
+              }),
+            }) as never
+          }
+        />
+      )
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Go" } })
+      fireEvent.click(screen.getByTestId("submit"))
+      await waitFor(() => expect(state.submitAttempts).toHaveLength(2))
+      expect((state.submitAttempts[1] as { submissionId: string }).submissionId).toBe(
+        saved.submissionId
+      )
+      expect(state.submitOptions[1]?.idempotencyKey).toMatch(/^[0-9a-f-]{36}$/)
+      expect(state.submitOptions[1]?.idempotencyKey).not.toBe(saved.submissionId)
+    })
+
+    it("U11: settles cleanly when Host accepts even if pending cleanup throws, and retries cleanup on reopen without duplicating", async () => {
+      let failRemove = true
+      const state = harness({
+        store: new Map([[STORAGE_KEYS.pairing, PAIRING]]) as never,
+      })
+      const origRemove = state.api.remove
+      state.api.remove = async (keys) => {
+        if (failRemove && keys.includes(STORAGE_KEYS.pendingSubmission)) {
+          throw new Error("storage_remove_failed")
+        }
+        await origRemove(keys)
+      }
+      const first = renderPanel(state)
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Go" } })
+      fireEvent.click(screen.getByTestId("submit"))
+
+      // Host accepted: draft clears and NO send error is shown despite remove failure!
+      await waitFor(() => expect(screen.queryByTestId("capture-preview")).toBeNull())
+      expect(screen.queryByTestId("submit-error")).toBeNull()
+      expect(state.submitAttempts).toHaveLength(1)
+      expect(state.store.get(STORAGE_KEYS.pendingSubmission)).toMatchObject({
+        receipt: "accepted",
+      })
+
+      // Storage recovers and panel reopens: accepted pending record is cleaned up cleanly.
+      failRemove = false
+      first.unmount()
+      renderPanel(state)
+      await waitFor(() => expect(state.store.has(STORAGE_KEYS.pendingSubmission)).toBe(false))
+      expect(state.submitAttempts).toHaveLength(1)
+    })
+
+    it("U02: explicit disconnect during pending write issues 0 Host calls and does not settle or re-write pending", async () => {
+      let releaseWrite!: () => void
+      const writeHeld = new Promise<void>((resolve) => {
+        releaseWrite = resolve
+      })
+      const base = harness({
+        store: new Map([[STORAGE_KEYS.pairing, PAIRING]]) as never,
+      })
+      const origWrite = base.api.write
+      base.api.write = async (key, value) => {
+        if (key === STORAGE_KEYS.pendingSubmission) await writeHeld
+        await origWrite(key, value)
+      }
+      renderPanel(base)
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Do not settle" } })
+      fireEvent.click(screen.getByTestId("submit"))
+      await waitFor(() => expect(screen.getByTestId("submit")).toBeDisabled())
+
+      fireEvent.click(screen.getByTestId("settings-toggle"))
+      fireEvent.click(await screen.findByTestId("disconnect"))
+      fireEvent.click(await screen.findByTestId("confirm-disconnect-confirm"))
+      await screen.findByText("pairTitle")
+
+      releaseWrite()
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      })
+      expect(base.submitAttempts).toHaveLength(0)
+      expect(base.store.has(STORAGE_KEYS.pendingSubmission)).toBe(false)
+    })
+
+    it("U06: recovers from permission API rejection during pairing without getting stuck busy", async () => {
+      const state = harness()
+      state.api.hasLoopbackPermission = async () => false
+      state.api.requestLoopbackPermission = async () => {
+        throw new Error("permission_api_boom")
+      }
+      renderPanel(state)
+      fireEvent.change(await screen.findByLabelText("pairPlaceholder"), {
+        target: { value: "cgnb1|somecode" },
+      })
+      fireEvent.click(screen.getByRole("button", { name: "pairGrant" }))
+      expect(await screen.findByTestId("pair-failure")).toHaveTextContent("pairPermissionFailed")
+      expect(screen.getByRole("button", { name: "pairGrant" })).toBeEnabled()
+    })
+
+    it("U06: exits submitting busy state and sends 0 Host requests if pending submission write fails", async () => {
+      const state = harness({
+        store: new Map([[STORAGE_KEYS.pairing, PAIRING]]) as never,
+      })
+      const origWrite = state.api.write
+      state.api.write = async (key, value) => {
+        if (key === STORAGE_KEYS.pendingSubmission) throw new Error("quota_exceeded")
+        await origWrite(key, value)
+      }
+      renderPanel(state)
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Go" } })
+      fireEvent.click(screen.getByTestId("submit"))
+
+      expect(await screen.findByTestId("submit-error")).toHaveTextContent("submitPrepareFailed")
+      expect(screen.getByTestId("submit")).toBeEnabled()
+      expect(state.submitAttempts).toHaveLength(0)
+    })
+  })
+
+  describe("Stage 3 — Page identity & handoff (U01, U10, U09, U05, U13)", () => {
+    it("U01: rejects same-origin navigation during capture instead of mixing new body with old URL", async () => {
+      const state = paired()
+      state.api.activeTab = async () => ({
+        id: 1,
+        url: "https://example.com/old-page",
+        title: "Old page",
+        windowId: 1,
+      })
+      // Simulate the tab navigating to /new-page before capturePage executes.
+      state.api.capturePage = async () => ({
+        ...RICH_CAPTURE,
+        title: "New page",
+        url: "https://example.com/new-page",
+        readableText: "New body content",
+        readableCharacterCount: 16,
+      })
+      renderPanel(state, FEATURED)
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      expect(await screen.findByTestId("submit-error")).toHaveTextContent("captureNavigated")
+      expect(screen.queryByTestId("capture-preview")).toBeNull()
+    })
+
+    it("U01: rejects right-clicked link handoff when tab navigated away from original page", async () => {
+      const state = paired({
+        sessionStore: new Map<string, unknown>([
+          [
+            CAPTURE_HANDOFFS_KEY,
+            [
+              {
+                requestId: "r-nav",
+                windowId: 1,
+                tabId: 4,
+                pageUrl: "https://example.com/origin-page",
+                mode: "link",
+                requestedAt: 995,
+                linkUrl: "https://example.com/clicked-link",
+              },
+            ],
+          ],
+        ]),
+      })
+      state.api.tabById = async () => ({
+        id: 4,
+        url: "https://example.com/navigated-elsewhere",
+        title: "Elsewhere",
+        windowId: 1,
+      })
+      renderPanel(state, FEATURED)
+      expect(await screen.findByTestId("submit-error")).toHaveTextContent("captureNavigated")
+      expect(screen.queryByTestId("capture-link")).toBeNull()
+    })
+
+    it("U10: clicking Text, Measure, or Screenshot on Tab A's toolbar never mutates Tab B's draft or page", async () => {
+      const tabA = { id: 1, url: "https://a.test/page", title: "Page A", windowId: 1 }
+      const tabB = { id: 2, url: "https://b.test/page", title: "Page B", windowId: 1 }
+      let active = tabA
+      const state = paired()
+      state.api.activeTab = async () => active
+      state.api.tabById = async (id) => (id === 1 ? tabA : id === 2 ? tabB : null)
+      state.api.capturePage = async (id) => ({
+        ...RICH_CAPTURE,
+        title: id === 1 ? "Page A" : "Page B",
+        url: id === 1 ? tabA.url : tabB.url,
+        documentId: `doc-${id}`,
+      })
+      renderPanel(state, FEATURED)
+      // Open floating toolbar while on Tab A.
+      fireEvent.click(await screen.findByTestId("toolbar-toggle"))
+      await waitFor(() => expect(state.toolbarStates.length).toBeGreaterThan(0))
+      // Switch active tab to Tab B and capture Tab B into the draft.
+      active = tabB
+      fireEvent.click(screen.getByTestId("capture-now"))
+      await waitFor(() =>
+        expect(screen.getByTestId("capture-url")).toHaveTextContent("https://b.test/page")
+      )
+      // Tab A's toolbar Shot button is marked disabled because draft belongs to Tab B.
+      expect(state.toolbarStates.at(-1)?.disabled).toContain("shot")
+
+      // Click Text, Measure, Screenshot, Pick on Tab A's toolbar:
+      // NONE may execute on Tab B or attach to Tab B's draft!
+      for (const action of ["text", "measure", "shot", "pick"] as const) {
+        act(() => state.pressToolbar?.(action, 1))
+        expect(await screen.findByTestId("submit-error")).toHaveTextContent("toolbarTargetStale")
+      }
+      expect(state.inspectCalls).not.toContain("edit-text:2")
+      expect(state.inspectCalls).not.toContain("measure:2")
+      expect(state.inspectCalls).not.toContain("pick:2")
+      expect(screen.queryByTestId(/^attachment-remove-/)).toBeNull()
+    })
+
+    it("U09: two window side panels sharing one handoff store never consume each other's or duplicate a request", async () => {
+      const sharedSession = new Map<string, unknown>()
+      const sharedSessionListeners = new Map<string, Set<(value: unknown) => void>>()
+      const makeWindowPanel = (windowId: number) => {
+        const h = paired({ sessionStore: sharedSession })
+        h.api.onSessionChange = (key, listener) => {
+          const set = sharedSessionListeners.get(key) ?? new Set()
+          set.add(listener)
+          sharedSessionListeners.set(key, set)
+          return () => set.delete(listener)
+        }
+        h.api.claimCaptureRequest = async () => {
+          const current = parseCaptureHandoffs(sharedSession.get(CAPTURE_HANDOFFS_KEY), 1_000)
+          const { claimed, remaining } = claimCaptureHandoff(current, windowId, 1_000)
+          if (claimed) {
+            if (remaining.length === 0) sharedSession.delete(CAPTURE_HANDOFFS_KEY)
+            else sharedSession.set(CAPTURE_HANDOFFS_KEY, remaining)
+          }
+          return claimed
+        }
+        return h
+      }
+
+      sharedSession.set(CAPTURE_HANDOFFS_KEY, [
+        { requestId: "req-w1", windowId: 1, tabId: 10, mode: "page", requestedAt: 999 },
+        { requestId: "req-w2", windowId: 2, tabId: 20, mode: "page", requestedAt: 999 },
+      ])
+      const panel1 = makeWindowPanel(1)
+      const panel2 = makeWindowPanel(2)
+      const view1 = renderPanel(panel1, FEATURED)
+      const view2 = renderPanel(panel2, FEATURED)
+      await waitFor(() => {
+        const urls = screen.getAllByTestId("capture-url").map((el) => el.textContent)
+        expect(urls.sort()).toEqual(["https://example.com/tab-10", "https://example.com/tab-20"])
+      })
+      expect(sharedSession.has(CAPTURE_HANDOFFS_KEY)).toBe(false)
+      view1.unmount()
+      view2.unmount()
+    })
+
+    it("U05: Inspect permission prompt is visible in-place and resumes Pick after grant", async () => {
+      let granted = false
+      const state = paired()
+      state.api.activeTab = async () => ({
+        id: 1,
+        url: "https://site.test/page",
+        title: "Site",
+        windowId: 1,
+      })
+      state.api.tabById = async () => ({
+        id: 1,
+        url: "https://site.test/page",
+        title: "Site",
+        windowId: 1,
+      })
+      state.api.requestPermissions = async () => {
+        granted = true
+        return true
+      }
+      state.api.capturePage = async () => {
+        if (!granted) throw new Error("Cannot access contents of the page")
+        return { ...RICH_CAPTURE, url: "https://site.test/page", documentId: "doc-site" }
+      }
+      renderPanel(state, FEATURED)
+      // Stay on Inspect tab and trigger Pick without site grant.
+      fireEvent.click(await screen.findByTestId("tab-inspect"))
+      fireEvent.click(screen.getByTestId("pick-element"))
+      // Prompt MUST be visible in-place on Inspect tab (not hidden on Send!).
+      const allowBtn = await screen.findByRole("button", { name: "captureAllowSite" })
+      expect(allowBtn).toBeVisible()
+
+      // Clicking Allow captures AND resumes the Pick action automatically!
+      fireEvent.click(allowBtn)
+      expect(await screen.findByTestId("pick-0")).toBeInTheDocument()
+      expect(state.inspectCalls).toContain("pick:1")
+    })
+
+    it("U13: cancelling ExtraPages mid-capture never adds the late page to the submission", async () => {
+      let releaseTab2!: () => void
+      const tab2Gate = new Promise<void>((resolve) => {
+        releaseTab2 = resolve
+      })
+      const state = paired()
+      const origCapture = state.api.capturePage
+      state.api.capturePage = async (tabId, opts) => {
+        if (tabId === 2) await tab2Gate
+        return origCapture(tabId, opts)
+      }
+      renderPanel(state, FEATURED)
+      await captureAndAsk()
+      fireEvent.click(screen.getByTestId("extra-pages-add"))
+      fireEvent.click(await screen.findByTestId("extra-pages-tab-2"))
+      // Cancel while tab 2 capture is still in flight.
+      fireEvent.click(screen.getByRole("button", { name: "cancel" }))
+      releaseTab2()
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      })
+      expect(screen.queryByTestId("extra-page-0")).toBeNull()
+      fireEvent.click(screen.getByTestId("submit"))
+      await waitFor(() => expect(state.submitted).toHaveLength(1))
+      expect(state.submitted[0]).not.toHaveProperty("additionalContexts")
+    })
+  })
+
+  describe("Stage 4 — UX & list/draft stability (U04, U07, U08, U12)", () => {
+    it("U04: immediately persists latest instruction edit before 400ms bulk window and merges on reopen without writing to local storage", async () => {
+      const state = paired()
+      const first = renderPanel(state, FEATURED)
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      // Let bulk capture save once, then type a fresh edit and unmount IMMEDIATELY (0ms!).
+      await new Promise((resolve) => setTimeout(resolve, 450))
+      fireEvent.change(screen.getByTestId("instruction"), {
+        target: { value: "Last millisecond edit" },
+      })
+      await waitFor(() =>
+        expect(state.sessionStore.get(SESSION_KEYS.draftEdits)).toMatchObject({
+          instruction: "Last millisecond edit",
+        })
+      )
+      first.unmount()
+      // Never written to disk (`chrome.storage.local`).
+      expect(JSON.stringify([...state.store.entries()])).not.toContain("Last millisecond edit")
+
+      // Reopen: restores full captured page merged with latest edit!
+      renderPanel(state, FEATURED)
+      expect(await screen.findByTestId("capture-preview")).toBeInTheDocument()
+      expect(screen.getByTestId("instruction")).toHaveValue("Last millisecond edit")
+    })
+
+    it("U04: reports quota failure when session draft save rejects", async () => {
+      const state = paired()
+      state.api.writeSession = async () => {
+        throw new Error("QUOTA_BYTES exceeded")
+      }
+      renderPanel(state, FEATURED)
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Unsaved" } })
+      expect(await screen.findByTestId("submit-error")).toHaveTextContent("draftSaveFailed")
+    })
+
+    it("U07: stale search response and stale pagination response never overwrite newer query or corrupt cursor", async () => {
+      let resolveOldSearch!: (v: unknown) => void
+      let resolveOldPage2!: (v: unknown) => void
+      const state = paired({
+        recent: [
+          {
+            submissionId: "init-1",
+            title: "Initial",
+            sourceHost: "a.test",
+            captureMode: "selection",
+            status: "completed",
+            submittedAt: 1,
+            updatedAt: 1,
+            deepLink: "cognia://session/1",
+          },
+        ],
+        nextPageToken: "p2-init",
+      })
+      const base = clientFactory(state, FEATURED)
+      render(
+        <SidePanel
+          api={state.api}
+          now={() => 1_000}
+          makeClient={() =>
+            ({
+              ...base(),
+              list: async (opts: { query?: string; pageToken?: string } = {}) => {
+                if (opts.pageToken === "p2-init") {
+                  return new Promise((resolve) => {
+                    resolveOldPage2 = resolve
+                  })
+                }
+                if (opts.query === "alpha") {
+                  return new Promise((resolve) => {
+                    resolveOldSearch = resolve
+                  })
+                }
+                if (opts.query === "beta") {
+                  return {
+                    items: [
+                      {
+                        submissionId: "beta-1",
+                        title: "Beta result",
+                        sourceHost: "beta.test",
+                        captureMode: "selection",
+                        status: "completed",
+                        submittedAt: 2,
+                        updatedAt: 2,
+                        deepLink: "cognia://session/b",
+                      },
+                    ],
+                    nextPageToken: "p2-beta",
+                  }
+                }
+                return base().list(opts)
+              },
+            }) as never
+          }
+        />
+      )
+      await screen.findByText("Initial")
+      // Start slow Load More on initial list.
+      fireEvent.click(screen.getByTestId("recent-load-more"))
+      await waitFor(() => expect(resolveOldPage2).toBeDefined())
+
+      // Search "alpha" (slow), wait past debounce, then search "beta" (fast).
+      fireEvent.change(screen.getByTestId("recent-search"), { target: { value: "alpha" } })
+      await new Promise((resolve) => setTimeout(resolve, 340))
+      await waitFor(() => expect(resolveOldSearch).toBeDefined())
+
+      fireEvent.change(screen.getByTestId("recent-search"), { target: { value: "beta" } })
+      expect(await screen.findByText("Beta result")).toBeInTheDocument()
+
+      // Now BOTH stale "alpha" search and stale "p2-init" pagination arrive late!
+      await act(async () => {
+        resolveOldSearch({
+          items: [
+            {
+              submissionId: "alpha-1",
+              title: "Stale Alpha",
+              sourceHost: "alpha.test",
+              captureMode: "selection",
+              status: "completed",
+              submittedAt: 1,
+              updatedAt: 1,
+              deepLink: "cognia://session/a",
+            },
+          ],
+        })
+        resolveOldPage2({
+          items: [
+            {
+              submissionId: "old-p2",
+              title: "Stale Page 2",
+              sourceHost: "old.test",
+              captureMode: "selection",
+              status: "completed",
+              submittedAt: 1,
+              updatedAt: 1,
+              deepLink: "cognia://session/o",
+            },
+          ],
+          nextPageToken: undefined,
+        })
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      })
+
+      expect(screen.getByText("Beta result")).toBeInTheDocument()
+      expect(screen.queryByText("Stale Alpha")).toBeNull()
+      expect(screen.queryByText("Stale Page 2")).toBeNull()
+      // Beta's cursor was NOT corrupted by stale responses.
+      expect(screen.getByTestId("recent-load-more")).toBeEnabled()
+    })
+
+    it("U08: stopping a page-2 running task updates that row immediately and removes Stop", async () => {
+      const state = paired({
+        recent: [
+          {
+            submissionId: "p1-done",
+            title: "First page task",
+            sourceHost: "a.test",
+            captureMode: "selection",
+            status: "completed",
+            submittedAt: 2,
+            updatedAt: 2,
+            deepLink: "cognia://session/1",
+          },
+        ],
+        olderPage: [
+          {
+            submissionId: "p2-run",
+            title: "Second page running task",
+            sourceHost: "b.test",
+            captureMode: "selection",
+            status: "running",
+            submittedAt: 1,
+            updatedAt: 1,
+            deepLink: "cognia://session/2",
+          },
+        ],
+        nextPageToken: "page-2",
+      })
+      renderPanel(state, FEATURED)
+      fireEvent.click(await screen.findByTestId("recent-load-more"))
+      expect(await screen.findByText("Second page running task")).toBeInTheDocument()
+      const stopBtn = screen.getByTestId("recent-stop-p2-run")
+      expect(stopBtn).toBeEnabled()
+
+      fireEvent.click(stopBtn)
+      await waitFor(() => expect(state.cancelled).toEqual(["p2-run"]))
+      // Stop button disappears and row reflects cancelled status immediately!
+      await waitFor(() => expect(screen.queryByTestId("recent-stop-p2-run")).toBeNull())
+      expect(screen.getByText("statusCancelled")).toBeInTheDocument()
+    })
+
+    it("U12: late partial answer and late error never overwrite an already-displayed terminal answer", async () => {
+      let resolvePartial!: (v: unknown) => void
+      let resolveTerminal!: (v: unknown) => void
+      let call = 0
+      const state = paired({
+        recent: [
+          {
+            submissionId: "sub-ans",
+            title: "Live task",
+            sourceHost: "a.test",
+            captureMode: "selection",
+            status: "running",
+            submittedAt: 1,
+            updatedAt: 10,
+            deepLink: "cognia://session/ans",
+          },
+        ],
+      })
+      const base = clientFactory(state, FEATURED)
+      render(
+        <SidePanel
+          api={state.api}
+          now={() => 1_000}
+          makeClient={() =>
+            ({
+              ...base(),
+              result: async () => {
+                call++
+                if (call === 1) {
+                  return new Promise((resolve) => {
+                    resolvePartial = resolve
+                  })
+                }
+                return new Promise((resolve) => {
+                  resolveTerminal = resolve
+                })
+              },
+            }) as never
+          }
+        />
+      )
+      // Expand while running -> starts slow partial read (call #1).
+      fireEvent.click(await screen.findByTestId("recent-answer-toggle-sub-ans"))
+      await waitFor(() => expect(call).toBe(1))
+
+      // Host moves task to completed -> statusHint refreshes list -> triggers call #2.
+      state.recent = [
+        {
+          ...state.recent[0]!,
+          status: "completed",
+          updatedAt: 20,
+        },
+      ]
+      await act(async () => {
+        await state.api.writeSession(SESSION_KEYS.statusHint, 2_000)
+      })
+      await waitFor(() => expect(call).toBe(2))
+
+      // Terminal answer (call #2) arrives FIRST.
+      await act(async () => {
+        resolveTerminal({
+          submissionId: "sub-ans",
+          sessionId: "session-1",
+          status: "completed",
+          updatedAt: 20,
+          answeredAt: 20,
+          deepLink: "cognia://session/ans",
+          text: "Final verified answer",
+        })
+      })
+      expect(await screen.findByTestId("recent-answer-sub-ans")).toHaveTextContent(
+        "Final verified answer"
+      )
+
+      // Now stale partial answer (call #1) arrives LATE -> MUST NOT overwrite terminal answer!
+      await act(async () => {
+        resolvePartial({
+          submissionId: "sub-ans",
+          sessionId: "session-1",
+          status: "running",
+          updatedAt: 10,
+          answeredAt: 10,
+          deepLink: "cognia://session/ans",
+          text: "Old partial snippet",
+        })
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      })
+      expect(screen.getByTestId("recent-answer-sub-ans")).toHaveTextContent("Final verified answer")
+      expect(screen.getByTestId("recent-answer-sub-ans")).not.toHaveTextContent(
+        "Old partial snippet"
+      )
+    })
+
+    it("U03 (review): in-session retry after lost redrive response reuses the SAME redrive key without unmounting", async () => {
+      const state = harness({
+        store: new Map([[STORAGE_KEYS.pairing, PAIRING]]) as never,
+        submitStatus: "host_unavailable",
+      })
+      renderPanel(state)
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Go" } })
+      fireEvent.click(screen.getByTestId("submit"))
+      await screen.findByTestId("submit-stalled")
+      const subId = (state.submitAttempts[0] as { submissionId: string }).submissionId
+
+      // Redrive in the SAME session; response is lost (network error).
+      state.submitStatus = "queued"
+      state.submitError = new Error("redrive response lost")
+      fireEvent.click(screen.getByTestId("submit-retry"))
+      await waitFor(() => expect(state.submitAttempts).toHaveLength(2))
+      const redriveKey = state.submitOptions[1]?.idempotencyKey
+      expect(redriveKey).toMatch(/^[0-9a-f-]{36}$/)
+      expect(redriveKey).not.toBe(subId)
+
+      // Retry again WITHOUT closing the panel: MUST reuse `redriveKey`, not mint a third key!
+      state.submitError = undefined
+      fireEvent.click(screen.getByTestId("submit"))
+      await waitFor(() => expect(state.submitAttempts).toHaveLength(3))
+      expect((state.submitAttempts[2] as { submissionId: string }).submissionId).toBe(subId)
+      expect(state.submitOptions[2]?.idempotencyKey).toBe(redriveKey)
+    })
+
+    it("U04 (review): fresh capture + immediate typing + 0ms unmount preserves BOTH capture and latest edit", async () => {
+      const state = paired()
+      const first = renderPanel(state, FEATURED)
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      // No sleep! Type immediately and unmount right away.
+      fireEvent.change(screen.getByTestId("instruction"), {
+        target: { value: "Immediate after capture" },
+      })
+      await waitFor(() =>
+        expect(state.sessionStore.get(SESSION_KEYS.draftEdits)).toMatchObject({
+          instruction: "Immediate after capture",
+        })
+      )
+      first.unmount()
+
+      renderPanel(state, FEATURED)
+      expect(await screen.findByTestId("capture-preview")).toBeInTheDocument()
+      expect(screen.getByTestId("instruction")).toHaveValue("Immediate after capture")
+    })
+
+    it("U02/U11 (review): reconnecting after local-mode late accepted receipt reconciles without minting a duplicate submissionId", async () => {
+      let resolveSubmit!: (value: unknown) => void
+      const state = harness({
+        store: new Map([[STORAGE_KEYS.pairing, PAIRING]]) as never,
+      })
+      const base = clientFactory(state, CAPABILITY)
+      render(
+        <SidePanel
+          api={state.api}
+          now={() => 1_000}
+          makeClient={() =>
+            ({
+              ...base(),
+              submit: async (request: unknown) => {
+                state.submitAttempts.push(request)
+                return new Promise<unknown>((resolve) => {
+                  resolveSubmit = resolve
+                })
+              },
+            }) as never
+          }
+        />
+      )
+      fireEvent.click(await screen.findByTestId("capture-now"))
+      await screen.findByTestId("capture-preview")
+      fireEvent.change(screen.getByTestId("instruction"), { target: { value: "Once only" } })
+      fireEvent.click(screen.getByTestId("submit"))
+      await waitFor(() => expect(state.submitAttempts).toHaveLength(1))
+
+      // Switch to local mode while submit is in flight; late accepted receipt lands.
+      fireEvent.click(screen.getByTestId("settings-toggle"))
+      fireEvent.click(await screen.findByRole("button", { name: "useLocalMode" }))
+      await screen.findByTestId("panel-local")
+      resolveSubmit({
+        submissionId: (state.submitAttempts[0] as { submissionId: string }).submissionId,
+        sessionId: "session-1",
+        acceptedAt: 1,
+        status: "queued",
+        deepLink: "cognia://session/session-1",
+      })
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      })
+
+      // Reconnect to Host: draft is still shown, pending `accepted` was NOT
+      // prematurely deleted, and clicking Send reconciles with ZERO duplicate submit!
+      fireEvent.click(screen.getByRole("button", { name: "connectHost" }))
+      await screen.findByTestId("panel-paired")
+      fireEvent.click(screen.getByTestId("submit"))
+      await waitFor(() => expect(screen.queryByTestId("capture-preview")).toBeNull())
+      expect(state.submitAttempts).toHaveLength(1)
+    })
+
+    it("U10 (review): stale Tab A toolbar click never cancels active text editing on Tab B", async () => {
+      const tabA = { id: 1, url: "https://a.test/page", title: "Page A", windowId: 1 }
+      const tabB = { id: 2, url: "https://b.test/page", title: "Page B", windowId: 1 }
+      let active = tabA
+      const state = paired()
+      state.api.activeTab = async () => active
+      state.api.tabById = async (id) => (id === 1 ? tabA : id === 2 ? tabB : null)
+      state.api.capturePage = async (id) => ({
+        ...RICH_CAPTURE,
+        title: id === 1 ? "Page A" : "Page B",
+        url: id === 1 ? tabA.url : tabB.url,
+        documentId: `doc-${id}`,
+      })
+      renderPanel(state, FEATURED)
+      fireEvent.click(await screen.findByTestId("toolbar-toggle"))
+      await waitFor(() => expect(state.toolbarStates.length).toBeGreaterThan(0))
+
+      // Switch to Tab B, capture Tab B, and start text editing on Tab B.
+      active = tabB
+      fireEvent.click(screen.getByTestId("capture-now"))
+      await waitFor(() =>
+        expect(screen.getByTestId("capture-url")).toHaveTextContent("https://b.test/page")
+      )
+      fireEvent.click(screen.getByTestId("text-edit-start"))
+      await screen.findByTestId("text-editing")
+
+      // Click Text on Tab A's stale toolbar: MUST NOT stop Tab B's text editing!
+      act(() => state.pressToolbar?.("text", 1))
+      expect(await screen.findByTestId("submit-error")).toHaveTextContent("toolbarTargetStale")
+      expect(screen.getByTestId("text-editing")).toBeInTheDocument()
+      expect(state.inspectCalls).not.toContain("stop-text:2:true")
+    })
+
+    it("U05 (review): right-click Inspect on Tab A succeeds even when Tab B was previously captured", async () => {
+      const state = paired()
+      renderPanel(state, FEATURED)
+      await captureAndAsk()
+      expect(screen.getByTestId("capture-url")).toHaveTextContent("https://example.com/a")
+
+      // Now right-click Inspect on Tab 4 while Tab 1 is currently captured.
+      await state.api.writeSession(CAPTURE_HANDOFFS_KEY, [
+        { requestId: "r-inspect-4", windowId: 1, tabId: 4, mode: "inspect", requestedAt: 1_000 },
+      ])
+      expect(await screen.findByTestId("pick-0")).toBeInTheDocument()
+      expect(state.inspectCalls).toContain("pick:4")
+      expect(screen.queryByTestId("submit-error")).toBeNull()
+    })
+
+    it("U12 (review): late error after terminal answer never blanks the terminal answer", async () => {
+      let rejectStale!: (err: Error) => void
+      let resolveTerminal!: (v: unknown) => void
+      let call = 0
+      const state = paired({
+        recent: [
+          {
+            submissionId: "sub-err",
+            title: "Task",
+            sourceHost: "a.test",
+            captureMode: "selection",
+            status: "running",
+            submittedAt: 1,
+            updatedAt: 10,
+            deepLink: "cognia://session/err",
+          },
+        ],
+      })
+      const base = clientFactory(state, FEATURED)
+      render(
+        <SidePanel
+          api={state.api}
+          now={() => 1_000}
+          makeClient={() =>
+            ({
+              ...base(),
+              result: async () => {
+                call += 1
+                if (call === 1) {
+                  return new Promise((_, reject) => {
+                    rejectStale = reject
+                  })
+                }
+                return new Promise((resolve) => {
+                  resolveTerminal = resolve
+                })
+              },
+            }) as never
+          }
+        />
+      )
+      fireEvent.click(await screen.findByTestId("recent-answer-toggle-sub-err"))
+      await waitFor(() => expect(call).toBe(1))
+      state.recent = [{ ...state.recent[0]!, status: "completed", updatedAt: 20 }]
+      await act(async () => {
+        await state.api.writeSession(SESSION_KEYS.statusHint, 2_000)
+      })
+      await waitFor(() => expect(call).toBe(2))
+      await act(async () => {
+        resolveTerminal({
+          submissionId: "sub-err",
+          sessionId: "session-1",
+          status: "completed",
+          updatedAt: 20,
+          answeredAt: 20,
+          deepLink: "cognia://session/err",
+          text: "Terminal stays visible",
+        })
+      })
+      expect(await screen.findByTestId("recent-answer-sub-err")).toHaveTextContent(
+        "Terminal stays visible"
+      )
+      await act(async () => {
+        rejectStale(new Error("stale timeout"))
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      })
+      expect(screen.getByTestId("recent-answer-sub-err")).toHaveTextContent(
+        "Terminal stays visible"
+      )
     })
   })
 })

@@ -1,6 +1,6 @@
 {
   "name": "@cognia/browser-extension",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "private": true,
   "description": "Capture, inspect, edit and export pages locally in Chrome/Edge, with optional Cognia task delivery and agent control.",
   "type": "module",

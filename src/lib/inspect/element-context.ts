@@ -468,9 +468,10 @@ export function accessibleName(element: Element): string | undefined {
   const tag = element.tagName.toLowerCase()
   if (tag === "input" || tag === "textarea" || tag === "select") {
     const id = element.getAttribute("id")
-    const labelFor = id
-      ? element.ownerDocument.querySelector(`label[for="${id.replace(/["\\]/g, "\\$&")}"]`)
-      : element.closest("label")
+    const labelFor =
+      (id
+        ? element.ownerDocument.querySelector(`label[for="${id.replace(/["\\]/g, "\\$&")}"]`)
+        : null) ?? element.closest("label")
     const text = labelFor ? visibleText(labelFor) : ""
     if (text) return text
     const placeholder = element.getAttribute("placeholder")
@@ -616,6 +617,7 @@ export function describeElement(element: Element, elementId: string): ElementDes
   const role = roleOf(element)
   const name = accessibleName(element)
   const text = visibleText(element)
+  const roundPx = (value: number) => Math.round(value * 100) / 100
   return {
     elementId,
     selector: uniqueSelector(element),
@@ -627,10 +629,10 @@ export function describeElement(element: Element, elementId: string): ElementDes
     textEditable: element.children.length === 0 && text.length > 0,
     attributes: reportedAttributes(element),
     box: {
-      x: Math.round(rect.left),
-      y: Math.round(rect.top),
-      width: Math.round(rect.width),
-      height: Math.round(rect.height),
+      x: roundPx(rect.left),
+      y: roundPx(rect.top),
+      width: roundPx(rect.width),
+      height: roundPx(rect.height),
     },
     viewport: {
       width: view?.innerWidth ?? 0,

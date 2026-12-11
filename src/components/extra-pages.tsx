@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { Badge, Button } from "@cognia/plugin-ui"
 
 import type { BrowserApi, TabRef } from "@ext/src/lib/browser-api"
@@ -16,7 +16,7 @@ export interface ExtraPagesProps {
   totalBytes: number
   budgetBytes: number
   /** Read a tab the person picked; the origin permission is already granted. */
-  onAdd: (tab: TabRef) => Promise<void>
+  onAdd: (tab: TabRef, signal?: AbortSignal) => Promise<void>
   onRemove: (index: number) => void
 }
 
@@ -48,39 +48,85 @@ export function ExtraPages({
   onRemove,
 }: ExtraPagesProps) {
   const [tabs, setTabs] = useState<TabRef[] | null>(null)
+  const [opening, setOpening] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [adding, setAdding] = useState<number | null>(null)
+  /** Generation bumped on cancel, reopen or unmount so late adds never land (U13). */
+  const generationRef = useRef(0)
+  const abortRef = useRef<AbortController | null>(null)
+
+  useEffect(
+    () => () => {
+      generationRef.current += 1
+      abortRef.current?.abort()
+      abortRef.current = null
+    },
+    []
+  )
 
   const full = pages.length >= maxExtra
   const overBudget = totalBytes > budgetBytes
 
-  const openPicker = async () => {
+  const cancelPicker = () => {
+    generationRef.current += 1
+    abortRef.current?.abort()
+    abortRef.current = null
+    setOpening(false)
+    setAdding(null)
     setError(null)
-    const granted = await api.requestPermissions({ permissions: ["tabs"] })
-    if (!granted) {
-      setError(api.message("pagesTabsDenied"))
-      return
+    setTabs(null)
+  }
+
+  const openPicker = async () => {
+    const gen = ++generationRef.current
+    abortRef.current?.abort()
+    abortRef.current = null
+    setOpening(true)
+    setAdding(null)
+    setError(null)
+    try {
+      const granted = await api.requestPermissions({ permissions: ["tabs"] }).catch(() => false)
+      if (generationRef.current !== gen) return
+      if (!granted) {
+        setError(api.message("pagesTabsDenied"))
+        return
+      }
+      const listed = await api.listTabs().catch(() => [])
+      if (generationRef.current !== gen) return
+      setTabs(
+        listed.filter((tab) => shouldOfferCaptureMenu(tab.url) && !usedTabIds.includes(tab.id))
+      )
+    } finally {
+      if (generationRef.current === gen) setOpening(false)
     }
-    const listed = await api.listTabs().catch(() => [])
-    setTabs(listed.filter((tab) => shouldOfferCaptureMenu(tab.url) && !usedTabIds.includes(tab.id)))
   }
 
   const pick = async (tab: TabRef) => {
+    const gen = generationRef.current
+    abortRef.current?.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
+    const isActive = () => generationRef.current === gen && !controller.signal.aborted
     setError(null)
-    const pattern = originPattern(tab.url)
-    const granted = pattern ? await api.requestPermissions({ origins: [pattern] }) : false
-    if (!granted) {
-      setError(api.message("pagesOriginDenied"))
-      return
-    }
     setAdding(tab.id)
     try {
-      await onAdd(tab)
+      const pattern = originPattern(tab.url)
+      const granted = pattern
+        ? await api.requestPermissions({ origins: [pattern] }).catch(() => false)
+        : false
+      if (!isActive()) return
+      if (!granted) {
+        setError(api.message("pagesOriginDenied"))
+        return
+      }
+      await onAdd(tab, controller.signal)
+      if (!isActive()) return
       setTabs(null)
     } catch {
-      setError(api.message("pagesReadFailed"))
+      if (isActive()) setError(api.message("pagesReadFailed"))
     } finally {
-      setAdding(null)
+      if (abortRef.current === controller) abortRef.current = null
+      if (generationRef.current === gen) setAdding(null)
     }
   }
 
@@ -114,12 +160,22 @@ export function ExtraPages({
         <Button
           size="sm"
           variant="outline"
-          disabled={full}
+          disabled={full || opening}
           onClick={() => void openPicker()}
           data-testid="extra-pages-add"
         >
           {api.message("pagesAdd")}
         </Button>
+        {opening && !tabs ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={cancelPicker}
+            data-testid="extra-pages-cancel-opening"
+          >
+            {api.message("cancel")}
+          </Button>
+        ) : null}
         {pages.length > 0 ? (
           <Badge variant={overBudget ? "destructive" : "outline"} data-testid="extra-pages-budget">
             {api.message("pagesBudget", [
@@ -157,7 +213,7 @@ export function ExtraPages({
               ))}
             </ul>
           )}
-          <Button size="sm" variant="ghost" onClick={() => setTabs(null)}>
+          <Button size="sm" variant="ghost" onClick={cancelPicker}>
             {api.message("cancel")}
           </Button>
         </div>

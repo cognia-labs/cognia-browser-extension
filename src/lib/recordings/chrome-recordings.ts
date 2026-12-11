@@ -14,13 +14,16 @@ export function createChromeRecordingBrowser(): RecordingBrowser {
       const tab = await chrome.tabs.get(tabId).catch(() => null)
       return tab?.url ? { url: tab.url, title: tab.title ?? "" } : null
     },
-    async injectRecorder(tabId, { synthetic }) {
+    async injectRecorder(tabId, { synthetic, recordingId, generation }) {
       await chrome.scripting.executeScript({ target: { tabId }, files: [RECORDER_FILE] })
-      await chrome.scripting.executeScript({
+      const [started] = await chrome.scripting.executeScript({
         target: { tabId },
-        func: (synthetic: boolean) => globalThis.__cogniaStartTestRecorder?.(synthetic) ?? false,
-        args: [synthetic],
+        func: (synthetic: boolean, id: string | null, gen: number | null) =>
+          globalThis.__cogniaStartTestRecorder?.(synthetic, id ?? undefined, gen ?? undefined) ??
+          false,
+        args: [synthetic, recordingId ?? null, generation ?? null],
       })
+      return started?.result === true
     },
     hasOrigin: (pattern) => chrome.permissions.contains({ origins: [pattern] }),
     async setRecorderScripts(matches) {
@@ -43,10 +46,11 @@ export function createChromeRecordingBrowser(): RecordingBrowser {
         },
       ])
     },
-    async removeRecorder(tabId) {
+    async removeRecorder(tabId, expectedRecordingId) {
       const [injected] = await chrome.scripting.executeScript({
         target: { tabId },
         func: stopTestRecorder,
+        args: [expectedRecordingId ?? null],
       })
       // Plain data from the page's world; the controller cleans every step.
       return Array.isArray(injected?.result) ? (injected.result as unknown[]) : []

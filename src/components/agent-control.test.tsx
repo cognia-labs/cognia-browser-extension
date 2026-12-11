@@ -6,10 +6,14 @@ import type { BrowserApi } from "@ext/src/lib/browser-api"
 
 import { AgentControl } from "./agent-control"
 
-function harness(sessions: AgentSessions, options: { retryFails?: boolean } = {}) {
+function harness(
+  sessions: AgentSessions,
+  options: { retryFails?: boolean; resumeFails?: boolean } = {}
+) {
   const listeners = new Set<(value: unknown) => void>()
   const activated: number[] = []
   const retried: string[] = []
+  const resumed: string[] = []
   const onManage = jest.fn()
   const api = {
     message: (key: string, subs?: string[]) => (subs ? `${key}:${subs.join("/")}` : key),
@@ -28,11 +32,16 @@ function harness(sessions: AgentSessions, options: { retryFails?: boolean } = {}
       retried.push(id)
       if (options.retryFails) throw new Error("browser_permission_request_failed")
     },
+    resumeAgentSession: async (id: string) => {
+      resumed.push(id)
+      if (options.resumeFails) throw new Error("browser_agent_resume_failed")
+    },
   } as unknown as BrowserApi
   render(<AgentControl api={api} conversationTitles={{ s1: "Checkout bug" }} onManage={onManage} />)
   return {
     activated,
     retried,
+    resumed,
     onManage,
     push: (next: AgentSessions) => act(() => listeners.forEach((listener) => listener(next))),
   }
@@ -116,5 +125,27 @@ describe("AgentControl", () => {
       "agentControlRetryFailed"
     )
     expect(screen.getByTestId("agent-control-retry-s1")).toBeEnabled()
+  })
+
+  it("offers explicit Resume for paused sessions, including when no tabs remain (F01)", async () => {
+    const h = harness({
+      s1: session("s1", { tabIds: [], takeover: true }),
+    })
+    expect(await screen.findByTestId("agent-control-no-tabs-s1")).toHaveTextContent(
+      "agentControlPausedNoTabs"
+    )
+    fireEvent.click(screen.getByTestId("agent-control-resume-s1"))
+    await waitFor(() => expect(h.resumed).toEqual(["s1"]))
+    h.push({ s1: session("s1", { tabIds: [], takeover: false }) })
+    await waitFor(() => expect(screen.queryByTestId("agent-control")).toBeNull())
+  })
+
+  it("reports when Resume fails from the panel (F01)", async () => {
+    harness({ s1: session("s1", { tabIds: [5], takeover: true }) }, { resumeFails: true })
+    fireEvent.click(await screen.findByTestId("agent-control-resume-s1"))
+    expect(await screen.findByTestId("agent-control-error")).toHaveTextContent(
+      "agentControlResumeFailed"
+    )
+    expect(screen.getByTestId("agent-control-resume-s1")).toBeEnabled()
   })
 })

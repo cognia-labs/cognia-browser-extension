@@ -16,6 +16,7 @@ import {
 } from "@ext/src/lib/agent/site-permissions"
 import { AGENT_SESSIONS_KEY } from "@ext/src/lib/agent/sessions"
 import { BADGE_COLORS } from "@ext/src/lib/background/status-tracker"
+import { registerContextMenus } from "@ext/src/lib/background/context-menus"
 import { createChromeNetworkRulesBrowser } from "@ext/src/lib/network-rules/chrome-network-rules"
 import { isPageRulesMessage } from "@ext/src/lib/network-rules/page"
 import { isRuleCommandMessage } from "@ext/src/lib/network-rules/store"
@@ -28,19 +29,14 @@ import {
 } from "@ext/src/lib/recordings/controller"
 import { PANEL_PORT, createWorker } from "@ext/src/lib/background/worker"
 import {
-  CAPTURE_MENU_IDS,
-  CAPTURE_REQUEST_KEY,
-  QUICK_ACTIONS,
-  QUICK_ACTION_LABEL_KEYS,
   captureRequestForCommand,
   captureRequestForMenu,
   captureRequestForOmnibox,
-  quickActionMenuId,
+  isCaptureHandoffClaimMessage,
   shouldOfferCaptureMenu,
   type CaptureRequest,
 } from "@ext/src/lib/capture/capture-request"
 import { createHostClient, restoreSigner } from "@ext/src/lib/client"
-import { isBlockedUrl, parsePreferences } from "@ext/src/lib/preferences"
 import { STORAGE_KEYS } from "@ext/src/lib/browser-api"
 
 /**
@@ -114,50 +110,31 @@ export default defineBackground(() => {
   void chrome.sidePanel?.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => undefined)
 
   /**
-   * Record a capture for the panel and open it. `open` must run in the
-   * gesture's own turn — an `await` before it would lose the gesture — so the
-   * write and the open start together.
+   * Record a window-scoped capture handoff in session memory and open the
+   * panel. `open` must run in the gesture's own turn — an `await` before it
+   * would lose the gesture — so the worker handoff and the open start together.
    */
   function requestCapture(request: CaptureRequest, windowId: number | undefined, url: string) {
-    void (async () => {
-      const preferences = parsePreferences(await local.get(STORAGE_KEYS.preferences))
-      // A blocked site opens the panel, which says why, but records nothing.
-      if (isBlockedUrl(url, preferences.blockedHosts)) return
-      await chrome.storage.local.set({ [CAPTURE_REQUEST_KEY]: request })
-    })()
+    const handoff: CaptureRequest = {
+      ...request,
+      ...(windowId !== undefined ? { windowId } : {}),
+      ...(shouldOfferCaptureMenu(url) ? { pageUrl: url } : {}),
+    }
+    void ready.then(() => worker.recordCaptureRequest(handoff, url)).catch(() => undefined)
     if (windowId !== undefined) void chrome.sidePanel?.open({ windowId }).catch(() => undefined)
   }
 
+  let menuRegistration: Promise<unknown> = Promise.resolve()
   chrome.runtime.onInstalled.addListener(() => {
-    // Recreated on every install/update rather than guarded: `contextMenus`
-    // entries do not survive an update, and a duplicate-id create throws.
-    void chrome.contextMenus?.removeAll().then(() => {
-      const web = ["http://*/*", "https://*/*"]
-      type Contexts = NonNullable<chrome.contextMenus.CreateProperties["contexts"]>
-      const menu = (id: string, key: string, contexts: string[], parentId?: string) =>
-        chrome.contextMenus.create({
-          id,
-          title: chrome.i18n.getMessage(key),
-          contexts: contexts as unknown as Contexts,
-          documentUrlPatterns: web,
-          ...(parentId ? { parentId } : {}),
-        })
-      menu(CAPTURE_MENU_IDS.selection, "contextMenuSelection", ["selection"])
-      menu(CAPTURE_MENU_IDS.page, "contextMenuPage", ["page"])
-      menu(CAPTURE_MENU_IDS.article, "contextMenuArticle", ["page"])
-      menu(CAPTURE_MENU_IDS.link, "contextMenuLink", ["link"])
-      menu(CAPTURE_MENU_IDS.image, "contextMenuImage", ["image"])
-      menu(CAPTURE_MENU_IDS.inspect, "contextMenuInspect", ["page", "link", "image", "selection"])
-      menu(CAPTURE_MENU_IDS.quick, "contextMenuQuick", ["page", "selection"])
-      for (const action of QUICK_ACTIONS) {
-        menu(
-          quickActionMenuId(action),
-          QUICK_ACTION_LABEL_KEYS[action],
-          ["page", "selection"],
-          CAPTURE_MENU_IDS.quick
-        )
-      }
-    })
+    // Recreated on every install/update using the Chrome 116+ callback form of
+    // `contextMenus.removeAll` (serialized so back-to-back installs never collide — D02).
+    menuRegistration = menuRegistration.then(() =>
+      registerContextMenus(
+        chrome.contextMenus,
+        () => chrome.runtime.lastError,
+        (key) => chrome.i18n.getMessage(key)
+      ).catch(() => false)
+    )
   })
 
   chrome.contextMenus?.onClicked.addListener((info, tab) => {
@@ -221,6 +198,12 @@ export default defineBackground(() => {
 
   chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
     if (sender.id !== chrome.runtime.id) return false
+    if (isCaptureHandoffClaimMessage(message)) {
+      void ready
+        .then(() => worker.claimCaptureRequest(message.windowId, sender.url))
+        .then(sendResponse, () => sendResponse(null))
+      return true
+    }
     if (isAgentPermissionMessage(message)) {
       void ready
         .then(() => worker.onPermissionMessage(message, sender.url))
@@ -229,7 +212,12 @@ export default defineBackground(() => {
     }
     if (isAgentControlMessage(message)) {
       void ready
-        .then(() => worker.runtime.control(message, sender.tab?.id))
+        .then(() =>
+          worker.onControlMessage(message, {
+            ...(sender.tab?.id !== undefined ? { tabId: sender.tab.id } : {}),
+            ...(sender.url !== undefined ? { url: sender.url } : {}),
+          })
+        )
         .then(sendResponse, () => sendResponse(false))
       return true
     }
@@ -259,8 +247,19 @@ export default defineBackground(() => {
       const tabId = sender.tab.id
       void ready
         .then(async () => {
-          if (isRecordingStepMessage(message)) await worker.recordings.step(tabId, message.step)
-          else await worker.recordings.stopTab(tabId)
+          if (isRecordingStepMessage(message)) {
+            await worker.recordings.step(tabId, message.step, {
+              ...(typeof message.recordingId === "string"
+                ? { recordingId: message.recordingId }
+                : {}),
+              ...(typeof message.generation === "number" ? { generation: message.generation } : {}),
+            })
+          } else {
+            await worker.recordings.stopTab(
+              tabId,
+              typeof message.recordingId === "string" ? message.recordingId : undefined
+            )
+          }
         })
         .then(
           () => sendResponse(true),
@@ -297,6 +296,7 @@ export default defineBackground(() => {
   chrome.tabs.onRemoved.addListener((tabId) => {
     void ready.then(() => worker.runtime.tabRemoved(tabId))
     void ready.then(() => worker.recordings.stopTab(tabId)).catch(() => undefined)
+    void ready.then(() => worker.networkRules.tabRemoved(tabId)).catch(() => undefined)
   })
 
   // A recording tab loaded a page: the recorder goes back in. A

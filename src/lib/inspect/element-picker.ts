@@ -29,7 +29,8 @@ import { startTextEditing, type TextChange, type TextEditSession } from "./text-
 import { PROBE_ATTRIBUTE } from "./framework-source"
 import { measureBoxes, measureGuides, type MeasuredElement, type MeasureResult } from "./measure"
 import { POINTING_ATTRIBUTE } from "./interaction-recorder"
-import { alikeElements, elementsInBox } from "./multi-select"
+import { alikeElements, elementsInBox, promoteSvg } from "./multi-select"
+import { findSpatialNeighbor, type SpatialDirection } from "./spatial-nav"
 import { checkFocusOrder, type FocusCheck } from "./focus-order"
 import {
   adjustChanges,
@@ -92,6 +93,17 @@ export interface AdjustOptions {
 
 /** The style edits an adjustment made; `null` when cancelled or the element left. */
 export type AdjustResult = Record<string, string> | null
+
+/** A keyboard input forwarded from the extension's side panel into an active pass. */
+export interface PickerKeyInput {
+  key: string
+  code?: string
+  shiftKey?: boolean
+  altKey?: boolean
+  ctrlKey?: boolean
+  metaKey?: boolean
+  isComposing?: boolean
+}
 
 export interface ElementPicker {
   /** Wait for the person to pick an element; `null` when they cancel or time out. */
@@ -158,6 +170,12 @@ export interface ElementPicker {
   adjust(options: AdjustOptions): Promise<AdjustResult>
   /** Finish an adjustment in progress, keeping what it changed. */
   finishAdjust(): boolean
+  /**
+   * Forward a keyboard action from the extension's side panel while a pick,
+   * measure or adjust pass is active (Chrome keeps focus in the native side
+   * panel until the user clicks the page).
+   */
+  sendKey(input: PickerKeyInput): boolean
 }
 
 declare global {
@@ -176,62 +194,179 @@ interface Held {
 const HOST_ID = "__cognia-element-picker"
 const FOCUS_HOST_ID = "__cognia-focus-order"
 const OVERLAY_CSS =
-  ":host{all:initial}.layer{position:fixed;inset:0;pointer-events:none;z-index:2147483647}" +
+  ":host{all:initial;font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}" +
+  ".layer{position:fixed;inset:0;pointer-events:none;z-index:2147483647}" +
   ".margin,.box,.padding{position:fixed;box-sizing:border-box;pointer-events:none}" +
-  ".margin{background:rgba(246,178,107,.28)}.box{outline:2px solid #2563eb;background:rgba(37,99,235,.08)}" +
-  ".padding{background:rgba(147,196,125,.30)}" +
-  ".tag{position:fixed;padding:2px 6px;border-radius:4px;background:#1e3a8a;color:#fff;" +
-  "font:500 11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:nowrap;max-width:60vw;" +
-  "overflow:hidden;text-overflow:ellipsis}" +
-  ".hint{position:fixed;top:12px;left:50%;transform:translateX(-50%);padding:6px 12px;border-radius:999px;" +
-  "background:#111827;color:#fff;font:500 12px/1.4 system-ui,-apple-system,sans-serif;" +
-  "box-shadow:0 6px 24px rgba(0,0,0,.25);max-width:90vw;text-align:center}" +
-  ".flash .box{outline-color:#16a34a;background:rgba(22,163,74,.12)}" +
-  ".box.anchor{outline:2px dashed #dc2626;background:rgba(220,38,38,.06)}" +
-  ".guide{position:fixed;background:#dc2626}" +
-  ".len{position:fixed;transform:translate(-50%,-50%);padding:1px 4px;border-radius:3px;" +
-  "background:#dc2626;color:#fff;font:600 10px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:nowrap}" +
-  ".num{position:fixed;transform:translate(-50%,-50%);padding:0 3px;border-radius:3px;color:#fff;" +
-  "font:600 9px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:nowrap}" +
-  ".num.m{background:#c2410c}.num.p{background:#15803d}" +
+  ".margin{background:rgba(251,146,60,.14);outline:1px dashed rgba(249,115,22,.42);outline-offset:-1px}" +
+  ".box{border:1.5px solid #3b82f6;background:rgba(59,130,246,.08);box-shadow:0 0 0 1px rgba(255,255,255,.68);animation:cg-in .12s ease-out}" +
+  ".padding{background:rgba(16,185,129,.16)}" +
+  // Refined dark frosted inspector badge (syntax-colored selector + dimensions + optional font/stack).
+  ".tag{position:fixed;display:inline-flex;align-items:center;gap:6px;padding:3px 8px;border-radius:7px;" +
+  "background:rgba(15,23,42,.92);color:#f8fafc;border:1px solid rgba(255,255,255,.14);" +
+  "backdrop-filter:blur(10px) saturate(150%);-webkit-backdrop-filter:blur(10px) saturate(150%);" +
+  "font:500 11px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:nowrap;" +
+  "max-width:min(420px,82vw);box-shadow:0 6px 20px rgba(2,6,23,.28)}" +
+  ".tag-name{display:inline-flex;align-items:center;min-width:0;overflow:hidden;text-overflow:ellipsis}" +
+  ".tag-el{color:#93c5fd;font-weight:600}.tag-id{color:#6ee7b7;overflow:hidden;text-overflow:ellipsis}" +
+  ".tag-sep{width:1px;height:10px;background:rgba(255,255,255,.18);flex:0 0 auto}" +
+  ".tag-dim{color:#f1f5f9;font-variant-numeric:tabular-nums;flex:0 0 auto}" +
+  ".tag-font{color:#94a3b8;font-size:10.5px;overflow:hidden;text-overflow:ellipsis;max-width:160px}" +
+  ".tag-stack{padding:0 4px;border-radius:4px;background:rgba(99,102,241,.28);color:#c7d2fe;font-size:10px;font-weight:600;flex:0 0 auto}" +
+  // Floating frosted HUD docked at bottom-center (auto-dodges to top when cursor approaches bottom).
+  ".hint{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);display:inline-flex;align-items:center;gap:8px;" +
+  "padding:6px 11px;border-radius:12px;background:rgba(15,23,42,.88);color:rgba(241,245,249,.92);" +
+  "border:1px solid rgba(255,255,255,.13);backdrop-filter:blur(14px) saturate(160%);-webkit-backdrop-filter:blur(14px) saturate(160%);" +
+  "font:500 11.5px/1.4 system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;" +
+  "box-shadow:0 12px 32px rgba(2,6,23,.3),inset 0 1px 0 rgba(255,255,255,.08);" +
+  "max-width:calc(100vw - 24px);white-space:nowrap;animation:cg-hint .18s cubic-bezier(.2,.8,.2,1);transition:top .15s ease,bottom .15s ease}" +
+  ".hint.dock-top{bottom:auto;top:14px}" +
+  ".hint-dot{width:7px;height:7px;border-radius:999px;background:#38bdf8;box-shadow:0 0 0 3px rgba(56,189,248,.22);flex:0 0 auto}" +
+  ".hint[data-tone='multi'] .hint-dot{background:#a78bfa;box-shadow:0 0 0 3px rgba(167,139,250,.22)}" +
+  ".hint[data-tone='measure'] .hint-dot{background:#fb7185;box-shadow:0 0 0 3px rgba(251,113,133,.22)}" +
+  ".hint[data-tone='adjust'] .hint-dot{background:#fbbf24;box-shadow:0 0 0 3px rgba(251,191,36,.22)}" +
+  ".hint[data-tone='text'] .hint-dot{background:#34d399;box-shadow:0 0 0 3px rgba(52,211,153,.22)}" +
+  ".hint-body{display:inline-flex;align-items:center;gap:8px;min-width:0;overflow:hidden}" +
+  ".hint-seg{display:inline-flex;align-items:center;gap:4px;color:rgba(226,232,240,.84);min-width:0}" +
+  ".hint-seg:first-child{color:#f8fafc;font-weight:600}" +
+  ".hint-sep{width:1px;height:12px;background:rgba(255,255,255,.14);flex:0 0 auto}" +
+  ".hint kbd{display:inline-flex;align-items:center;justify-content:center;min-width:17px;height:17px;padding:0 4.5px;" +
+  "box-sizing:border-box;border-radius:5px;background:rgba(255,255,255,.11);border:1px solid rgba(255,255,255,.17);" +
+  "border-bottom-width:1.5px;color:#f8fafc;font:600 10px/1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}" +
+  ".flash .box{border-color:#10b981;background:rgba(16,185,129,.12)}" +
+  ".box.anchor{border:1.5px dashed #f43f5e;background:rgba(244,63,94,.06);box-shadow:none}" +
+  ".guide{position:fixed;background:#f43f5e}" +
+  ".len{position:fixed;transform:translate(-50%,-50%);padding:1px 5px;border-radius:4px;" +
+  "background:rgba(225,29,72,.94);color:#fff;font:600 10px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;" +
+  "white-space:nowrap;box-shadow:0 2px 6px rgba(225,29,72,.3)}" +
+  ".num{position:fixed;transform:translate(-50%,-50%);padding:1px 4px;border-radius:4px;color:#fff;" +
+  "font:600 9px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:nowrap;box-shadow:0 1px 3px rgba(0,0,0,.22)}" +
+  ".num.m{background:rgba(234,88,12,.92)}.num.p{background:rgba(5,150,105,.92)}" +
   ".handle{position:fixed;width:9px;height:9px;transform:translate(-50%,-50%);box-sizing:border-box;" +
-  "background:#fff;border:2px solid #2563eb;border-radius:2px}" +
-  // Motion: the highlight glides from element to element while pointing,
-  // the tag and hint ease in, and a pick confirms with a green pulse before
-  // the overlay goes. None of it for someone who asked for less motion.
-  ".box{box-shadow:0 0 0 4px rgba(37,99,235,.12);animation:cg-in .16s ease-out}" +
-  ".glide .margin,.glide .box,.glide .padding,.glide .tag,.glide .num{transition:" +
-  "left .14s cubic-bezier(.2,.8,.2,1),top .14s cubic-bezier(.2,.8,.2,1)," +
-  "width .14s cubic-bezier(.2,.8,.2,1),height .14s cubic-bezier(.2,.8,.2,1)}" +
-  ".tag{border-radius:6px;background:#1d4ed8;box-shadow:0 4px 14px rgba(29,78,216,.35);animation:cg-tag .16s ease-out}" +
-  ".hint{animation:cg-hint .22s cubic-bezier(.2,.8,.2,1)}" +
+  "background:#fff;border:2px solid #3b82f6;border-radius:2px;box-shadow:0 1px 3px rgba(0,0,0,.25)}" +
+  // Snappy 70ms glide between siblings only; `.tag` and `.num` snap cleanly.
+  ".glide .margin,.glide .box,.glide .padding{transition:" +
+  "left .07s cubic-bezier(.2,.8,.2,1),top .07s cubic-bezier(.2,.8,.2,1)," +
+  "width .07s cubic-bezier(.2,.8,.2,1),height .07s cubic-bezier(.2,.8,.2,1)}" +
   ".picked .margin,.picked .padding,.picked .num{opacity:0;transition:opacity .12s}" +
-  ".picked .box{outline-color:#16a34a;background:rgba(22,163,74,.14);animation:cg-pulse .3s ease-out forwards}" +
-  ".picked .tag{background:#15803d}" +
-  "@keyframes cg-in{from{opacity:0;transform:scale(.97)}}" +
-  "@keyframes cg-tag{from{opacity:0;transform:translateY(3px)}}" +
-  "@keyframes cg-hint{from{opacity:0;transform:translate(-50%,-8px)}}" +
-  "@keyframes cg-pulse{from{box-shadow:0 0 0 0 rgba(22,163,74,.55)}to{box-shadow:0 0 0 14px rgba(22,163,74,0)}}" +
-  "@keyframes cg-pop{from{opacity:0;transform:translate(-40%,-50%) scale(.4)}}" +
+  ".picked .box{border-color:#10b981;background:rgba(16,185,129,.14);animation:cg-pulse .28s ease-out forwards}" +
+  ".picked .tag{background:rgba(6,95,70,.95);border-color:rgba(52,211,153,.45)}" +
+  "@keyframes cg-in{from{opacity:0;transform:scale(.985)}}" +
+  "@keyframes cg-hint{from{opacity:0;transform:translate(-50%,8px)}}" +
+  "@keyframes cg-pulse{from{box-shadow:0 0 0 0 rgba(16,185,129,.55)}to{box-shadow:0 0 0 11px rgba(16,185,129,0)}}" +
+  "@keyframes cg-pop{from{opacity:0;transform:translate(-30%,-45%) scale(.4)}}" +
   // Choosing several: each chosen element outlined and numbered, the box
   // being dragged, and what it would take, dashed.
   ".sel-layer{position:fixed;inset:0;pointer-events:none}" +
-  ".sel{position:fixed;box-sizing:border-box;border:2px solid #7c3aed;border-radius:4px;" +
-  "background:rgba(124,58,237,.08);animation:cg-in .16s ease-out}" +
-  ".selnum{position:fixed;min-width:18px;height:18px;padding:0 5px;box-sizing:border-box;border-radius:9px;" +
-  "background:#7c3aed;color:#fff;font:700 10px/18px ui-monospace,SFMono-Regular,Menlo,monospace;text-align:center;" +
-  "transform:translate(-40%,-50%);box-shadow:0 2px 6px rgba(76,29,149,.4);animation:cg-pop .22s cubic-bezier(.2,.8,.2,1.3)}" +
-  ".marquee{position:fixed;box-sizing:border-box;border:1.5px dashed #7c3aed;border-radius:3px;background:rgba(124,58,237,.07)}" +
-  ".cand{position:fixed;box-sizing:border-box;border:1.5px dashed rgba(124,58,237,.85);border-radius:3px;background:rgba(124,58,237,.05)}" +
-  ".hint .done{pointer-events:auto;margin-left:10px;padding:2px 10px;border:0;border-radius:999px;background:#7c3aed;" +
-  "color:#fff;font:600 12px/1.5 system-ui,-apple-system,sans-serif;cursor:pointer}" +
-  ".hint .done:hover{background:#6d28d9}" +
-  ".picked~.sel-layer .sel{border-color:#16a34a;background:rgba(22,163,74,.12)}" +
-  ".picked~.sel-layer .selnum{background:#15803d}" +
+  ".sel{position:fixed;box-sizing:border-box;border:1.5px solid #8b5cf6;border-radius:4px;" +
+  "background:rgba(139,92,246,.09);animation:cg-in .14s ease-out}" +
+  ".selnum{position:fixed;min-width:16px;height:16px;padding:0 4px;box-sizing:border-box;border-radius:8px;" +
+  "background:#7c3aed;color:#fff;font:700 9.5px/16px ui-monospace,SFMono-Regular,Menlo,monospace;text-align:center;" +
+  "box-shadow:0 2px 5px rgba(76,29,149,.35);animation:cg-pop .2s cubic-bezier(.2,.8,.2,1.3)}" +
+  ".marquee{position:fixed;box-sizing:border-box;border:1.5px dashed #8b5cf6;border-radius:4px;background:rgba(139,92,246,.08)}" +
+  ".cand{position:fixed;box-sizing:border-box;border:1.5px dashed rgba(139,92,246,.85);border-radius:4px;background:rgba(139,92,246,.05)}" +
+  ".hint .done{pointer-events:auto;margin-left:2px;height:22px;padding:0 10px;border:1px solid rgba(255,255,255,.16);" +
+  "border-radius:7px;background:#6366f1;color:#fff;font:600 11.5px/1 system-ui,-apple-system,sans-serif;cursor:pointer;flex:0 0 auto}" +
+  ".hint .done:hover{background:#4f46e5}" +
+  ".picked~.sel-layer .sel{border-color:#10b981;background:rgba(16,185,129,.12)}" +
+  ".picked~.sel-layer .selnum{background:#059669}" +
   "@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}"
 
 /** How long a pick's confirmation shows before the overlay goes. */
 const CONFIRM_MS = 220
+/** Brief hold before switching from a child to its ancestor while crossing a small gap. */
+const GAP_HOLD_MS = 120
+/** Max distance (px) from `current` where stepping onto an ancestor is treated as gap crossing. */
+const GAP_RADIUS = 10
+/** Minimum band thickness / perpendicular span (px) required to show a `.num` badge without overlap. */
+const MIN_NUM_BAND = 14
+const MIN_NUM_SPAN = 24
+/** Minimum empty-marquee drag length (px) to suppress a click; smaller drags stay clicks. */
+const EMPTY_DRAG_MIN = 12
+/** Pointer travel (px) required to unlock keyboard-stepped selection back to hover tracking. */
+const KEYBOARD_UNLOCK_PX = 4
+/** Bottom clearance (px) before the bottom-docked HUD dodges to the top edge. */
+const HUD_DODGE_PX = 84
+
+/** Whether the host platform uses Apple modifier conventions (`⌘`, `⌥`, `⇧`). */
+export function isMacPlatform(win: Pick<Window, "navigator">): boolean {
+  const nav = win.navigator as (Navigator & { userAgentData?: { platform?: string } }) | undefined
+  const platform = nav?.userAgentData?.platform || nav?.platform || nav?.userAgent || ""
+  return /mac|iphone|ipad|ipod/i.test(platform)
+}
+
+/**
+ * Split a `·`-separated hint string into segments of plain text and `<kbd>`
+ * tokens, normalizing modifier labels for macOS (`⌥`/`⌘`/`⇧`/`↵`/`⌫`) vs
+ * Windows/Linux (`Alt`/`Ctrl`/`Shift`/`Enter`/`Del`).
+ */
+export function formatHintSegments(
+  text: string,
+  mac: boolean
+): Array<Array<{ kind: "text" | "kbd"; value: string }>> {
+  const KEY_RE =
+    /(Ctrl\/⌘|⌘\/Ctrl|Cmd\/Ctrl|↑↓←→|Shift|Option|Alt|Enter|Backspace|Delete|Tab|Esc|\[|\]|(?<![A-Za-z])[APT](?![A-Za-z]))/g
+  const mapKey = (raw: string): string => {
+    switch (raw) {
+      case "Alt":
+      case "Option":
+        return mac ? "⌥" : "Alt"
+      case "Ctrl/⌘":
+      case "⌘/Ctrl":
+      case "Cmd/Ctrl":
+        return mac ? "⌘" : "Ctrl"
+      case "Shift":
+        return mac ? "⇧" : "Shift"
+      case "Enter":
+        return mac ? "↵" : "Enter"
+      case "Backspace":
+      case "Delete":
+        return mac ? "⌫" : "Del"
+      default:
+        return raw
+    }
+  }
+  return text
+    .split(/\s*·\s*/)
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((segment) => {
+      const tokens: Array<{ kind: "text" | "kbd"; value: string }> = []
+      let last = 0
+      for (const match of segment.matchAll(KEY_RE)) {
+        const index = match.index ?? 0
+        if (index > last) tokens.push({ kind: "text", value: segment.slice(last, index) })
+        tokens.push({ kind: "kbd", value: mapKey(match[0]) })
+        last = index + match[0].length
+      }
+      if (last < segment.length) tokens.push({ kind: "text", value: segment.slice(last) })
+      return tokens
+    })
+}
+
+function compactFontLabel(style: {
+  fontFamily: string
+  fontSize: string
+  lineHeight: string
+  fontWeight: string
+}): string {
+  const raw = (style.fontFamily.split(",")[0] ?? "").trim().replace(/^["']|["']$/g, "")
+  if (!raw) return ""
+  const family = /^(system-ui|-apple-system|BlinkMacSystemFont|Segoe UI)$/i.test(raw)
+    ? "System"
+    : raw
+  const size = style.fontSize || ""
+  const weight =
+    style.fontWeight && style.fontWeight !== "400" && style.fontWeight !== "normal"
+      ? ` ${style.fontWeight}`
+      : ""
+  return `${family}${size ? ` ${size}` : ""}${weight}`
+}
+
+function splitElementLabel(label: string): { tag: string; qualifier: string } {
+  const idx = label.search(/[.#[]/)
+  if (idx <= 0) return { tag: label, qualifier: "" }
+  return { tag: label.slice(0, idx), qualifier: label.slice(idx) }
+}
 
 /**
  * The font an element is set in, the way WhatFont says it: the first family
@@ -276,7 +411,11 @@ export function installElementPicker(
   const doc = win.document
   const held = new Map<string, Held>()
   const ids = new WeakMap<Element, string>()
-  let active: { finish: () => void; keep?: () => void } | null = null
+  let active: {
+    finish: () => void
+    keep?: () => void
+    sendKey?: (input: PickerKeyInput) => boolean
+  } | null = null
   let editing: { session: TextEditSession; host: HTMLElement } | null = null
   let focusStops: string[] = []
   /** The stops the check found something wrong with, drawn red. */
@@ -300,43 +439,128 @@ export function installElementPicker(
     return { host, root, layer }
   }
 
+  const mac = isMacPlatform(win)
+  const layerSlots = new WeakMap<HTMLElement, Map<string, HTMLElement>>()
+
+  /** Build the frosted bottom-docked HUD pill with platform-aware `<kbd>` chips. */
+  function createHintBar(tone: "pick" | "multi" | "measure" | "adjust" | "text" = "pick") {
+    const bar = doc.createElement("div")
+    bar.className = "hint"
+    bar.setAttribute("role", "status")
+    bar.dataset.tone = tone
+    const dot = doc.createElement("span")
+    dot.className = "hint-dot"
+    dot.setAttribute("aria-hidden", "true")
+    const body = doc.createElement("span")
+    body.className = "hint-body"
+    bar.append(dot, body)
+    let lastText = ""
+    const setText = (text: string, nextTone?: typeof tone) => {
+      if (nextTone) bar.dataset.tone = nextTone
+      if (text === lastText) return
+      lastText = text
+      body.textContent = ""
+      const segments = formatHintSegments(text, mac)
+      segments.forEach((tokens, index) => {
+        if (index > 0) {
+          const sep = doc.createElement("span")
+          sep.className = "hint-sep"
+          sep.setAttribute("aria-hidden", "true")
+          body.appendChild(sep)
+        }
+        const seg = doc.createElement("span")
+        seg.className = "hint-seg"
+        for (const token of tokens) {
+          if (token.kind === "kbd") {
+            const kbd = doc.createElement("kbd")
+            kbd.textContent = token.value
+            seg.appendChild(kbd)
+          } else if (token.value) {
+            seg.appendChild(doc.createTextNode(token.value))
+          }
+        }
+        body.appendChild(seg)
+      })
+    }
+    const dodge = (pointerY: number | undefined) => {
+      if (pointerY === undefined || win.innerHeight < 220) return
+      bar.classList.toggle("dock-top", pointerY > win.innerHeight - HUD_DODGE_PX)
+    }
+    return { bar, setText, dodge }
+  }
+
   /**
    * Draw the margin, border and padding boxes of `element` into `layer` —
    * replacing what it showed, unless `keep`. While measuring, the two
    * elements are outlines alone, so the distance lines stay readable: the
    * anchor dashed, the target with its size below it, clear of the gap.
+   *
+   * Nodes are keyed by semantic role (`box`, `margin`, `m-t`, `p-l`, `tag`,
+   * ...) rather than positional index so switching between adjacent elements
+   * with different margin/padding sides never destroys `.tag` (re-playing its
+   * animation) or teleports a bottom margin pill to a top margin side.
    */
   function draw(
     layer: HTMLElement,
     element: Element | null,
-    { keep = false, outline }: { keep?: boolean; outline?: "anchor" | "target" } = {}
+    {
+      keep = false,
+      outline,
+      pointerY,
+      stack,
+    }: {
+      keep?: boolean
+      outline?: "anchor" | "target"
+      pointerY?: number
+      stack?: { index: number; total: number }
+    } = {}
   ) {
-    // The layer's nodes are reused in order, so a highlight that moves to
-    // another element glides there rather than being drawn anew.
-    let cursor = keep ? layer.children.length : 0
-    const slot = (className: string): HTMLElement => {
-      const existing = layer.children[cursor] as HTMLElement | undefined
-      cursor++
-      if (existing?.className === className) return existing
-      const node = doc.createElement("div")
-      node.className = className
-      if (existing) existing.replaceWith(node)
-      else layer.appendChild(node)
+    const prefix = keep ? `${outline ?? "keep"}:` : ""
+    let slots = layerSlots.get(layer)
+    if (!slots) {
+      slots = new Map()
+      layerSlots.set(layer, slots)
+    }
+    const used = new Set<string>()
+    const slot = (key: string, className: string): HTMLElement => {
+      const fullKey = `${prefix}${key}`
+      used.add(fullKey)
+      let node = slots.get(fullKey)
+      if (!node || !node.isConnected) {
+        node = doc.createElement("div")
+        node.className = className
+        layer.appendChild(node)
+        slots.set(fullKey, node)
+      } else {
+        if (node.className !== className) node.className = className
+        node.style.display = ""
+      }
       return node
     }
-    const trim = () => {
+    const hideUnused = () => {
       if (keep) return
-      while (layer.children.length > cursor) layer.lastElementChild?.remove()
+      for (const [key, node] of slots) {
+        if (!used.has(key)) node.style.display = "none"
+      }
+      // Clear any transient measure guides/labels appended outside `slots`.
+      for (const extra of [...layer.querySelectorAll(".guide, .len, .handle")]) extra.remove()
     }
     if (!element) {
-      trim()
+      hideUnused()
       return
     }
     const rect = element.getBoundingClientRect()
     const style = win.getComputedStyle(element)
-    const box = (className: string, left: number, top: number, width: number, height: number) => {
-      const node = slot(className)
-      node.style.borderRadius = className === "box" ? style.borderRadius : ""
+    const box = (
+      key: string,
+      className: string,
+      left: number,
+      top: number,
+      width: number,
+      height: number
+    ) => {
+      const node = slot(key, className)
+      node.style.borderRadius = key === "box" ? style.borderRadius : ""
       node.style.left = `${left}px`
       node.style.top = `${top}px`
       node.style.width = `${Math.max(0, width)}px`
@@ -361,27 +585,81 @@ export function installElementPicker(
       left: px(style.paddingLeft),
     }
     const label = (top: number) => {
-      const tag = slot("tag")
-      const font = outline ? "" : fontSummary(style)
-      tag.textContent = `${elementLabel(element)}  ${Math.round(rect.width)}×${Math.round(rect.height)}${font ? `  ·  ${font}` : ""}`
-      tag.style.left = `${Math.max(4, Math.min(rect.left, win.innerWidth - 200))}px`
-      tag.style.top = `${top}px`
+      const tag = slot("tag", "tag")
+      let nameEl = tag.querySelector<HTMLElement>(".tag-el")
+      let qualEl = tag.querySelector<HTMLElement>(".tag-id")
+      let dimEl = tag.querySelector<HTMLElement>(".tag-dim")
+      let fontSep = tag.querySelector<HTMLElement>(".tag-sep-font")
+      let fontEl = tag.querySelector<HTMLElement>(".tag-font")
+      let stackEl = tag.querySelector<HTMLElement>(".tag-stack")
+      if (!nameEl || !qualEl || !dimEl || !fontSep || !fontEl || !stackEl) {
+        tag.textContent = ""
+        const nameWrap = doc.createElement("span")
+        nameWrap.className = "tag-name"
+        nameEl = doc.createElement("span")
+        nameEl.className = "tag-el"
+        qualEl = doc.createElement("span")
+        qualEl.className = "tag-id"
+        nameWrap.append(nameEl, qualEl)
+        const dimSep = doc.createElement("span")
+        dimSep.className = "tag-sep"
+        dimEl = doc.createElement("span")
+        dimEl.className = "tag-dim"
+        fontSep = doc.createElement("span")
+        fontSep.className = "tag-sep tag-sep-font"
+        fontEl = doc.createElement("span")
+        fontEl.className = "tag-font"
+        stackEl = doc.createElement("span")
+        stackEl.className = "tag-stack"
+        tag.append(nameWrap, dimSep, dimEl, fontSep, fontEl, stackEl)
+      }
+      const { tag: elName, qualifier } = splitElementLabel(elementLabel(element))
+      nameEl.textContent = elName
+      qualEl.textContent = qualifier
+      qualEl.style.display = qualifier ? "" : "none"
+      dimEl.textContent = `${Math.round(rect.width)}×${Math.round(rect.height)}`
+      const font = outline ? "" : compactFontLabel(style)
+      fontEl.textContent = font
+      fontEl.style.display = font ? "" : "none"
+      fontSep.style.display = font ? "" : "none"
+      const depth = stack && stack.total > 1 ? `${stack.index + 1}/${stack.total}` : ""
+      stackEl.textContent = depth
+      stackEl.style.display = depth ? "" : "none"
+      const measuredWidth =
+        tag.offsetWidth > 0
+          ? tag.offsetWidth
+          : Math.min(
+              420,
+              Math.max(120, (elName.length + qualifier.length + font.length + 12) * 6.8)
+            )
+      tag.style.left = `${Math.max(6, Math.min(rect.left, Math.max(6, win.innerWidth - measuredWidth - 6)))}px`
+      tag.style.top = `${Math.max(6, Math.min(top, Math.max(6, win.innerHeight - 28)))}px`
     }
     if (outline) {
-      box(outline === "anchor" ? "box anchor" : "box", rect.left, rect.top, rect.width, rect.height)
+      box(
+        "box",
+        outline === "anchor" ? "box anchor" : "box",
+        rect.left,
+        rect.top,
+        rect.width,
+        rect.height
+      )
       if (outline === "target")
         label(rect.bottom + 26 <= win.innerHeight ? rect.bottom + 4 : Math.max(4, rect.top - 22))
-      trim()
+      hideUnused()
       return
     }
-    box(
-      "margin",
-      rect.left - margin.left,
-      rect.top - margin.top,
-      rect.width + margin.left + margin.right,
-      rect.height + margin.top + margin.bottom
-    )
-    box("box", rect.left, rect.top, rect.width, rect.height)
+    if (margin.top > 0 || margin.right > 0 || margin.bottom > 0 || margin.left > 0) {
+      box(
+        "margin",
+        "margin",
+        rect.left - margin.left,
+        rect.top - margin.top,
+        rect.width + margin.left + margin.right,
+        rect.height + margin.top + margin.bottom
+      )
+    }
+    box("box", "box", rect.left, rect.top, rect.width, rect.height)
     const inner = {
       left: rect.left + border.left,
       top: rect.top + border.top,
@@ -390,49 +668,80 @@ export function installElementPicker(
     }
     // Padding as a frame around the content box: four strips, so the content
     // itself stays readable under the highlight.
-    box("padding", inner.left, inner.top, inner.width, padding.top)
-    box(
-      "padding",
-      inner.left,
-      inner.top + inner.height - padding.bottom,
-      inner.width,
-      padding.bottom
-    )
-    box(
-      "padding",
-      inner.left,
-      inner.top + padding.top,
-      padding.left,
-      inner.height - padding.top - padding.bottom
-    )
-    box(
-      "padding",
-      inner.left + inner.width - padding.right,
-      inner.top + padding.top,
-      padding.right,
-      inner.height - padding.top - padding.bottom
-    )
-    // The numbers on the strips (VisBug): what each margin and padding is.
-    const num = (kind: "m" | "p", x: number, y: number, value: number) => {
-      if (value < 1) return
-      const node = slot(`num ${kind}`)
+    if (padding.top > 0) box("pad-t", "padding", inner.left, inner.top, inner.width, padding.top)
+    if (padding.bottom > 0)
+      box(
+        "pad-b",
+        "padding",
+        inner.left,
+        inner.top + inner.height - padding.bottom,
+        inner.width,
+        padding.bottom
+      )
+    if (padding.left > 0)
+      box(
+        "pad-l",
+        "padding",
+        inner.left,
+        inner.top + padding.top,
+        padding.left,
+        inner.height - padding.top - padding.bottom
+      )
+    if (padding.right > 0)
+      box(
+        "pad-r",
+        "padding",
+        inner.left + inner.width - padding.right,
+        inner.top + padding.top,
+        padding.right,
+        inner.height - padding.top - padding.bottom
+      )
+    // Only show numeric pills when the band is wide/tall enough to fit without
+    // overflowing onto tightly-spaced neighbors or colliding with each other.
+    const num = (
+      key: string,
+      kind: "m" | "p",
+      x: number,
+      y: number,
+      value: number,
+      span: number
+    ) => {
+      if (value < MIN_NUM_BAND || span < MIN_NUM_SPAN) return
+      const node = slot(key, `num ${kind}`)
       node.textContent = String(Math.round(value * 10) / 10)
       node.style.left = `${x}px`
       node.style.top = `${y}px`
     }
     const midX = rect.left + rect.width / 2
     const midY = rect.top + rect.height / 2
-    num("m", midX, rect.top - margin.top / 2, margin.top)
-    num("m", rect.right + margin.right / 2, midY, margin.right)
-    num("m", midX, rect.bottom + margin.bottom / 2, margin.bottom)
-    num("m", rect.left - margin.left / 2, midY, margin.left)
-    num("p", midX, inner.top + padding.top / 2, padding.top)
-    num("p", inner.left + inner.width - padding.right / 2, midY, padding.right)
-    num("p", midX, inner.top + inner.height - padding.bottom / 2, padding.bottom)
-    num("p", inner.left + padding.left / 2, midY, padding.left)
-    const above = rect.top - margin.top - 22
-    label(above > 4 ? above : Math.min(win.innerHeight - 24, rect.bottom + margin.bottom + 4))
-    trim()
+    num("m-t", "m", midX, rect.top - margin.top / 2, margin.top, rect.width)
+    num("m-r", "m", rect.right + margin.right / 2, midY, margin.right, rect.height)
+    num("m-b", "m", midX, rect.bottom + margin.bottom / 2, margin.bottom, rect.width)
+    num("m-l", "m", rect.left - margin.left / 2, midY, margin.left, rect.height)
+    num("p-t", "p", midX, inner.top + padding.top / 2, padding.top, inner.width)
+    num("p-r", "p", inner.left + inner.width - padding.right / 2, midY, padding.right, inner.height)
+    num(
+      "p-b",
+      "p",
+      midX,
+      inner.top + inner.height - padding.bottom / 2,
+      padding.bottom,
+      inner.width
+    )
+    num("p-l", "p", inner.left + padding.left / 2, midY, padding.left, inner.height)
+    // Place the tag away from the cursor approach edge when possible so
+    // closely-spaced neighbors above remain visible while aiming upward.
+    const above = rect.top - margin.top - 30
+    const below = rect.bottom + margin.bottom + 8
+    const canAbove = above > 6
+    const canBelow = below + 26 <= win.innerHeight
+    const nearTopEdge =
+      pointerY !== undefined &&
+      pointerY >= rect.top - 6 &&
+      pointerY <= rect.top + Math.min(12, rect.height / 3)
+    const tagTop = canAbove && (!nearTopEdge || !canBelow) ? above : canBelow ? below : above
+    label(tagTop)
+    hideUnused()
   }
 
   function boxOf(element: Element): ElementBox {
@@ -468,19 +777,41 @@ export function installElementPicker(
     draw(layer, target, { keep: true, outline: "target" })
     const from = boxOf(anchor)
     const to = boxOf(target)
-    for (const guide of measureGuides(from, to, measureBoxes(from, to))) {
+    const measuredResult = measureBoxes(from, to)
+    const tightInset =
+      measuredResult.insets !== undefined &&
+      (Math.min(from.width, to.width) < 48 || Math.min(from.height, to.height) < 48)
+    for (const guide of measureGuides(from, to, measuredResult)) {
       const line = doc.createElement("div")
       line.className = "guide"
+      const zero = guide.x1 === guide.x2 && guide.y1 === guide.y2
       const flat = guide.y1 === guide.y2
-      line.style.left = `${Math.min(guide.x1, guide.x2) - (flat ? 0 : 0.5)}px`
-      line.style.top = `${Math.min(guide.y1, guide.y2) - (flat ? 0.5 : 0)}px`
-      line.style.width = `${flat ? Math.abs(guide.x2 - guide.x1) : 1}px`
-      line.style.height = `${flat ? 1 : Math.abs(guide.y2 - guide.y1)}px`
+      if (zero) {
+        // Touching 0px seam: render a short tick marker so the 0px label is anchored.
+        const horizontal = measuredResult.horizontal !== undefined
+        line.style.left = `${guide.x1 - (horizontal ? 0.5 : 4)}px`
+        line.style.top = `${guide.y1 - (horizontal ? 4 : 0.5)}px`
+        line.style.width = `${horizontal ? 1 : 8}px`
+        line.style.height = `${horizontal ? 8 : 1}px`
+      } else {
+        line.style.left = `${Math.min(guide.x1, guide.x2) - (flat ? 0 : 0.5)}px`
+        line.style.top = `${Math.min(guide.y1, guide.y2) - (flat ? 0.5 : 0)}px`
+        line.style.width = `${flat ? Math.abs(guide.x2 - guide.x1) : 1}px`
+        line.style.height = `${flat ? 1 : Math.abs(guide.y2 - guide.y1)}px`
+      }
       const label = doc.createElement("div")
       label.className = "len"
       label.textContent = guide.label
-      label.style.left = `${(guide.x1 + guide.x2) / 2}px`
-      label.style.top = `${(guide.y1 + guide.y2) / 2}px`
+      let lx = (guide.x1 + guide.x2) / 2
+      let ly = (guide.y1 + guide.y2) / 2
+      // Spread inset pills slightly outward on tiny elements so top/right/bottom/left
+      // labels do not pile on top of each other.
+      if (tightInset && !zero) {
+        if (flat) lx += guide.x2 >= guide.x1 ? 8 : -8
+        else ly += guide.y2 >= guide.y1 ? 8 : -8
+      }
+      label.style.left = `${lx}px`
+      label.style.top = `${ly}px`
       layer.append(line, label)
     }
   }
@@ -517,7 +848,333 @@ export function installElementPicker(
     // The extension's own chrome — this overlay, the toolbar — is never picked.
     if (element.closest("[data-cognia-chrome]")) return null
     if (element === doc.documentElement) return doc.body
-    return element
+    return promoteSvg(element)
+  }
+
+  function hasLayout(element: Element): boolean {
+    const rect = element.getBoundingClientRect()
+    return rect.width > 0 && rect.height > 0
+  }
+
+  function distanceToRect(rect: DOMRect, x: number, y: number): number {
+    const dx = Math.max(0, rect.left - x, x - rect.right)
+    const dy = Math.max(0, rect.top - y, y - rect.bottom)
+    return Math.hypot(dx, dy)
+  }
+
+  /** Pickable elements stacked under viewport `(x, y)`, front-to-back, deduplicated. */
+  function stackAt(x: number, y: number): Element[] {
+    const raw: Element[] =
+      typeof doc.elementsFromPoint === "function"
+        ? doc.elementsFromPoint(x, y)
+        : typeof doc.elementFromPoint === "function"
+          ? [doc.elementFromPoint(x, y)].filter((el): el is Element => el !== null)
+          : []
+    const out: Element[] = []
+    for (const node of raw) {
+      const picked = pickable(node)
+      if (picked && !out.includes(picked)) out.push(picked)
+    }
+    return out
+  }
+
+  function hitAt(x: number, y: number, fallback: EventTarget | null): Element | null {
+    return stackAt(x, y)[0] ?? pickable(fallback)
+  }
+
+  function firstPickableChild(element: Element | null): Element | null {
+    if (!element) return null
+    let fallback: Element | null = null
+    for (const child of element.children) {
+      const picked = pickable(child)
+      if (!picked || picked === element) continue
+      if (hasLayout(picked)) return picked
+      fallback ??= picked
+    }
+    return fallback
+  }
+
+  function adjacentPickableSibling(element: Element | null, step: -1 | 1): Element | null {
+    if (!element) return null
+    let fallback: Element | null = null
+    let cursor = step > 0 ? element.nextElementSibling : element.previousElementSibling
+    while (cursor) {
+      const picked = pickable(cursor)
+      if (picked && picked !== element) {
+        if (hasLayout(picked)) return picked
+        fallback ??= picked
+      }
+      cursor = step > 0 ? cursor.nextElementSibling : cursor.previousElementSibling
+    }
+    return fallback
+  }
+
+  /**
+   * Shared precision target tracker for `interact` (`pick`/`measure`) and
+   * `pickMany`:
+   * - Holds a child target briefly while crossing small gaps (`<= GAP_RADIUS`)
+   *   so the highlight never balloons onto the parent container between tight siblings.
+   * - Locks the target at `pointerdown` so 2–5px micro-drift across a tight
+   *   boundary never lets Blink's common-ancestor `click.target` pick the parent.
+   * - Supports keyboard precision stepping (`↑/↓` parent/child, `←/→` sibling,
+   *   `Tab`/`Shift+Tab` stacked layers at cursor) that persists through clicks.
+   */
+  function createTargetTracker(onChange: (element: Element | null, instant: boolean) => void) {
+    let current: Element | null = null
+    let lastPointer: { x: number; y: number } | null = null
+    let lastMove: { type: string; x: number; y: number } | null = null
+    let keyboardLocked = false
+    let lockedAt: { x: number; y: number } | null = null
+    let stack: Element[] = []
+    let stackIndex = -1
+    let gapTimer: number | null = null
+    let gapPending: Element | null = null
+    let downTarget: Element | null = null
+
+    const clearGap = () => {
+      if (gapTimer !== null) {
+        win.clearTimeout(gapTimer)
+        gapTimer = null
+      }
+      gapPending = null
+    }
+    const setCurrent = (next: Element | null, instant: boolean) => {
+      clearGap()
+      if (next === current) return
+      const prev = current
+      current = next
+      const hierarchical = Boolean(prev && next && (prev.contains(next) || next.contains(prev)))
+      onChange(current, instant || hierarchical)
+    }
+
+    return {
+      get current() {
+        return current
+      },
+      meta(): { pointerY?: number; stack?: { index: number; total: number } } {
+        return {
+          ...(lastPointer ? { pointerY: lastPointer.y } : {}),
+          ...(stack.length > 1 && stackIndex >= 0
+            ? { stack: { index: stackIndex, total: stack.length } }
+            : {}),
+        }
+      },
+      onMove(event: Event, frozen = false) {
+        const pointer = event as MouseEvent
+        // Deduplicate synthetic `mousemove` immediately after `pointermove` at the same point.
+        if (
+          event.type === "mousemove" &&
+          lastMove?.type === "pointermove" &&
+          lastMove.x === pointer.clientX &&
+          lastMove.y === pointer.clientY
+        ) {
+          return
+        }
+        lastMove = { type: event.type, x: pointer.clientX, y: pointer.clientY }
+        lastPointer = { x: pointer.clientX, y: pointer.clientY }
+        if (frozen) return
+        if (keyboardLocked) {
+          if (
+            lockedAt &&
+            Math.hypot(pointer.clientX - lockedAt.x, pointer.clientY - lockedAt.y) <
+              KEYBOARD_UNLOCK_PX
+          ) {
+            return
+          }
+          keyboardLocked = false
+          lockedAt = null
+          stack = []
+          stackIndex = -1
+        }
+        const hit = hitAt(pointer.clientX, pointer.clientY, event.target)
+        if (!hit || hit === current) {
+          clearGap()
+          return
+        }
+        // Crossing a narrow gap onto an ancestor: hold the current sibling
+        // briefly so moving from A to B across a 2–8px gap never flashes the container.
+        if (
+          current &&
+          current.isConnected &&
+          hit.contains(current) &&
+          hasLayout(current) &&
+          distanceToRect(current.getBoundingClientRect(), pointer.clientX, pointer.clientY) <=
+            GAP_RADIUS
+        ) {
+          gapPending = hit
+          if (gapTimer === null) {
+            gapTimer = win.setTimeout(() => {
+              gapTimer = null
+              const next = gapPending
+              gapPending = null
+              if (next && next.isConnected) setCurrent(next, true)
+            }, GAP_HOLD_MS)
+          }
+          return
+        }
+        setCurrent(hit, false)
+      },
+      onDown(event: Event) {
+        const pointer = event as MouseEvent
+        lastPointer = { x: pointer.clientX, y: pointer.clientY }
+        const chosen =
+          keyboardLocked && current
+            ? current
+            : gapTimer !== null && current
+              ? current
+              : (hitAt(pointer.clientX, pointer.clientY, event.target) ?? current)
+        downTarget = chosen
+        clearGap()
+        if (chosen && chosen !== current) setCurrent(chosen, true)
+      },
+      clearDown() {
+        downTarget = null
+      },
+      resolveClick(event: Event): Element | null {
+        const element =
+          downTarget ??
+          (keyboardLocked && current ? current : null) ??
+          pickable(event.target) ??
+          current
+        downTarget = null
+        clearGap()
+        if (element && element !== current) {
+          current = element
+          onChange(current, true)
+        }
+        return element
+      },
+      onKey(event: PickerKeyInput): boolean {
+        if (event.isComposing) return false
+        // Never hijack OS/browser modifier combos (⌘←/→, Alt+←/→, Ctrl+Tab, Alt+Tab, ⌘+Tab).
+        if (event.metaKey || event.ctrlKey || event.altKey) return false
+
+        const dirOfKey: Record<string, SpatialDirection> = {
+          ArrowUp: "up",
+          ArrowDown: "down",
+          ArrowLeft: "left",
+          ArrowRight: "right",
+        }
+        const dir = dirOfKey[event.key]
+        if (dir) {
+          let next: Element | null = null
+          if (!current) {
+            next = lastPointer
+              ? hitAt(lastPointer.x, lastPointer.y, null)
+              : firstPickableChild(doc.body)
+          } else if (hasLayout(current)) {
+            // 2D spatial navigation on real laid-out pages: arrows move to the
+            // visually adjacent control or region in that direction, even across
+            // wrapper/card boundaries.
+            next = findSpatialNeighbor(win, doc, current, dir, (el) => pickable(el) === el)
+          } else if (dir === "up") {
+            const parent = current.parentElement
+            next = parent && parent !== doc.documentElement ? parent : null
+          } else if (dir === "down") {
+            next = firstPickableChild(current)
+          } else {
+            next = adjacentPickableSibling(current, dir === "right" ? 1 : -1)
+          }
+          if (next) {
+            keyboardLocked = true
+            lockedAt = lastPointer
+            stack = []
+            stackIndex = -1
+            const rect = next.getBoundingClientRect()
+            if (
+              rect.width > 0 &&
+              rect.height > 0 &&
+              (rect.top < 0 ||
+                rect.bottom > win.innerHeight ||
+                rect.left < 0 ||
+                rect.right > win.innerWidth)
+            ) {
+              next.scrollIntoView?.({ block: "nearest", inline: "nearest" })
+            }
+            setCurrent(next, false)
+          }
+          return true
+        }
+
+        if (event.code === "BracketLeft" || event.key === "[") {
+          const parent = current?.parentElement
+          if (parent && parent !== doc.documentElement) {
+            keyboardLocked = true
+            lockedAt = lastPointer
+            stack = []
+            stackIndex = -1
+            setCurrent(parent, true)
+          }
+          return true
+        }
+        if (event.code === "BracketRight" || event.key === "]") {
+          const child = current ? firstPickableChild(current) : firstPickableChild(doc.body)
+          if (child) {
+            keyboardLocked = true
+            lockedAt = lastPointer
+            stack = []
+            stackIndex = -1
+            setCurrent(child, true)
+          }
+          return true
+        }
+        if (event.key === "Tab") {
+          // Sample stacked layers under the pointer, OR at `current`'s own center
+          // after spatial arrow navigation moved `current` away from the pointer.
+          let probe = lastPointer
+          if (
+            current &&
+            hasLayout(current) &&
+            (!probe || distanceToRect(current.getBoundingClientRect(), probe.x, probe.y) > 4)
+          ) {
+            const rect = current.getBoundingClientRect()
+            probe = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+          }
+          let fresh = probe ? stackAt(probe.x, probe.y) : []
+          if (fresh.length <= 1 && current) {
+            fresh = []
+            for (
+              let node: Element | null = current;
+              node && node !== doc.documentElement;
+              node = node.parentElement
+            ) {
+              const p = pickable(node)
+              if (p && !fresh.includes(p)) fresh.push(p)
+            }
+          }
+          if (fresh.length > 1) {
+            const sameStack =
+              stack.length === fresh.length && stack.every((el, idx) => el === fresh[idx])
+            if (!sameStack) {
+              stack = fresh
+              stackIndex = current ? Math.max(0, stack.indexOf(current)) : 0
+            }
+            stackIndex = (stackIndex + (event.shiftKey ? -1 : 1) + stack.length) % stack.length
+            keyboardLocked = true
+            lockedAt = lastPointer
+            const next = stack[stackIndex] ?? null
+            if (next) {
+              clearGap()
+              current = next
+              onChange(current, true)
+            }
+          } else if (!current) {
+            const seed = fresh[0] ?? firstPickableChild(doc.body)
+            if (seed) {
+              keyboardLocked = true
+              lockedAt = lastPointer
+              setCurrent(seed, true)
+            }
+          }
+          return true
+        }
+        return false
+      },
+      dispose() {
+        clearGap()
+        downTarget = null
+      },
+    }
   }
 
   function revert(id: string): boolean {
@@ -725,97 +1382,116 @@ export function installElementPicker(
    */
   function interact<T>({
     hint,
+    tone = "pick",
     timeoutMs,
     render,
     choose,
   }: {
     hint: string
+    tone?: "pick" | "measure"
     timeoutMs: number
-    render: (layer: HTMLElement, current: Element | null) => void
+    render: (
+      layer: HTMLElement,
+      current: Element | null,
+      meta?: { pointerY?: number; stack?: { index: number; total: number } }
+    ) => void
     choose: (element: Element, shift: boolean, say: (text: string) => void) => T | undefined
   }): Promise<T | null> {
     active?.finish()
     return new Promise<T | null>((resolve) => {
       const { host, root, layer } = overlay()
-      // Glides from element to element while the pointer moves.
+      // Glides crisply between siblings while pointing.
       layer.classList.add("glide")
       // A bug recording leaves out the clicks the panel's pointing takes.
       host.setAttribute(POINTING_ATTRIBUTE, "1")
-      const bar = doc.createElement("div")
-      bar.className = "hint"
-      bar.setAttribute("role", "status")
-      bar.textContent = hint
-      root.appendChild(bar)
-      const say = (text: string) => {
-        bar.textContent = text
-      }
-      let current: Element | null = null
+      const hud = createHintBar(tone)
+      hud.setText(hint)
+      root.appendChild(hud.bar)
+      const say = (text: string) => hud.setText(text)
       let done = false
-      const show = (element: Element | null) => {
-        current = element
-        render(layer, element)
+      let still = 0
+      let pressing = false
+      const snapRender = (element: Element | null, instant: boolean) => {
+        if (instant) {
+          layer.classList.remove("glide")
+          render(layer, element, tracker.meta())
+          win.clearTimeout(still)
+          still = win.setTimeout(() => layer.classList.add("glide"), 90)
+        } else {
+          render(layer, element, tracker.meta())
+        }
       }
+      const tracker = createTargetTracker((element, instant) => snapRender(element, instant))
       const swallow = (event: Event) => {
         if (!trusted(event) || forOtherChrome(event)) return
         event.preventDefault()
         event.stopImmediatePropagation()
       }
+      const onDown = (event: Event) => {
+        if (!trusted(event) || forOtherChrome(event)) return
+        swallow(event)
+        try {
+          win.focus?.()
+        } catch {
+          // Focus may stay in the side panel, which forwards keys via `sendKey`.
+        }
+        if ((event as MouseEvent).button === 0) {
+          pressing = true
+          tracker.onDown(event)
+        }
+      }
+      const onUp = (event: Event) => {
+        if (!trusted(event) || forOtherChrome(event)) return
+        swallow(event)
+        pressing = false
+      }
       const onMove = (event: Event) => {
         if (!trusted(event)) return
-        const pointer = event as MouseEvent
-        const under =
-          typeof doc.elementFromPoint === "function"
-            ? doc.elementFromPoint(pointer.clientX, pointer.clientY)
-            : null
-        const element = pickable(under ?? event.target)
-        if (element && element !== current) show(element)
+        hud.dodge((event as MouseEvent).clientY)
+        tracker.onMove(event, pressing)
       }
       const decide = (element: Element, shift: boolean) => {
         const result = choose(element, shift, say)
-        if (result === undefined) render(layer, current)
+        if (result === undefined) render(layer, tracker.current, tracker.meta())
         else finish(result)
       }
       const onClick = (event: Event) => {
         if (!trusted(event) || forOtherChrome(event)) return
         swallow(event)
-        const element = pickable(event.target) ?? current
+        pressing = false
+        const element = tracker.resolveClick(event)
         if (element) decide(element, (event as MouseEvent).shiftKey)
+      }
+      const handleKey = (input: PickerKeyInput): boolean => {
+        if (input.isComposing) return false
+        if (input.key === "Escape") {
+          finish(null)
+          return true
+        }
+        if (
+          input.key === "Enter" &&
+          !input.metaKey &&
+          !input.ctrlKey &&
+          !input.altKey &&
+          tracker.current
+        ) {
+          decide(tracker.current, Boolean(input.shiftKey))
+          return true
+        }
+        return tracker.onKey(input)
       }
       const onKey = (event: KeyboardEvent) => {
         if (!trusted(event)) return
-        if (event.key === "Escape") {
-          swallow(event)
-          finish(null)
-        } else if (event.key === "Enter" && current) {
-          swallow(event)
-          decide(current, event.shiftKey)
-        } else if (event.key === "ArrowUp" && current?.parentElement) {
-          swallow(event)
-          if (current.parentElement !== doc.documentElement) show(current.parentElement)
-        } else if (event.key === "ArrowDown" && current?.firstElementChild) {
-          swallow(event)
-          show(current.firstElementChild)
-        }
+        if (handleKey(event)) swallow(event)
       }
       // Scrolling moves the page under the highlight: it follows at once,
       // not a glide behind.
-      let still = 0
-      const onScroll = () => {
-        layer.classList.remove("glide")
-        render(layer, current)
-        win.clearTimeout(still)
-        still = win.setTimeout(() => layer.classList.add("glide"), 150)
-      }
-      const blocked = [
-        "pointerdown",
-        "pointerup",
-        "mousedown",
-        "mouseup",
-        "dblclick",
-        "contextmenu",
-      ]
+      const onScroll = () => snapRender(tracker.current, true)
+      const blocked = ["mousedown", "mouseup", "dblclick", "contextmenu"]
       const listen = (on: boolean) => {
         const method = on ? "addEventListener" : "removeEventListener"
+        win[method]("pointerdown", onDown, true)
+        win[method]("pointerup", onUp, true)
         win[method]("mousemove", onMove, true)
         win[method]("pointermove", onMove, true)
         win[method]("click", onClick, true)
@@ -830,12 +1506,13 @@ export function installElementPicker(
         done = true
         win.clearTimeout(timer)
         win.clearTimeout(still)
+        tracker.dispose()
         listen(false)
         host.removeAttribute(POINTING_ATTRIBUTE)
         if (active === handle) active = null
         leaveOverlay({ host, root, layer }, result !== null, () => resolve(result))
       }
-      const handle = { finish: () => finish(null) }
+      const handle = { finish: () => finish(null), sendKey: handleKey }
       active = handle
       render(layer, null)
       listen(true)
@@ -886,18 +1563,15 @@ export function installElementPicker(
       const { host, root, layer } = overlay()
       layer.classList.add("glide")
       host.setAttribute(POINTING_ATTRIBUTE, "1")
-      const bar = doc.createElement("div")
-      bar.className = "hint"
-      bar.setAttribute("role", "status")
-      const words = doc.createElement("span")
+      const hud = createHintBar("pick")
       const done = doc.createElement("button")
       done.type = "button"
       done.className = "done"
       done.textContent = doneLabel
-      bar.append(words, done)
+      hud.bar.appendChild(done)
       const marks = doc.createElement("div")
       marks.className = "sel-layer"
-      root.append(bar, marks)
+      root.append(hud.bar, marks)
 
       const selected: Element[] = []
       /** Each chosen element's outline and number, kept so they animate in once. */
@@ -906,15 +1580,17 @@ export function installElementPicker(
       let marquee: { x: number; y: number; width: number; height: number } | null = null
       let down: { x: number; y: number } | null = null
       let suppressClick = false
-      let current: Element | null = null
       let finished = false
       let frame = 0
+      let still = 0
       const room = () => Math.max(0, max - selected.length)
       const accept = (element: Element) => pickable(element) === element
 
       const say = () => {
-        words.textContent =
-          selected.length > 0 ? selectedHint.replace("{n}", String(selected.length)) : hint
+        hud.setText(
+          selected.length > 0 ? selectedHint.replace("{n}", String(selected.length)) : hint,
+          selected.length > 0 ? "multi" : "pick"
+        )
         done.style.display = selected.length > 0 ? "" : "none"
       }
       const place = (
@@ -928,7 +1604,7 @@ export function installElementPicker(
       }
       const paint = () => {
         frame = 0
-        draw(layer, marquee ? null : current)
+        draw(layer, marquee ? null : tracker.current, tracker.meta())
         for (const [element, nodes] of drawn)
           if (!selected.includes(element)) {
             nodes.frame.remove()
@@ -949,8 +1625,10 @@ export function installElementPicker(
           const rect = element.getBoundingClientRect()
           place(nodes.frame, rect)
           nodes.number.textContent = String(index + 1)
-          nodes.number.style.left = `${Math.max(10, rect.left)}px`
-          nodes.number.style.top = `${Math.max(10, rect.top)}px`
+          const inset = rect.width >= 48 && rect.height >= 24
+          nodes.number.style.left = `${Math.max(6, rect.left + (inset ? 2 : 0))}px`
+          nodes.number.style.top = `${Math.max(6, rect.top + (inset ? 2 : 0))}px`
+          nodes.number.style.transform = inset ? "none" : "translate(-25%,-45%)"
         })
         // What the box being dragged would take.
         const inside = marquee ? elementsInBox(doc, marquee, accept, room()) : []
@@ -989,6 +1667,16 @@ export function installElementPicker(
             ? win.requestAnimationFrame(paint)
             : (paint(), 0)
       }
+      const tracker = createTargetTracker((_element, instant) => {
+        if (instant) {
+          layer.classList.remove("glide")
+          paint()
+          win.clearTimeout(still)
+          still = win.setTimeout(() => layer.classList.add("glide"), 90)
+        } else {
+          repaint()
+        }
+      })
       const toggle = (elements: Element[], on?: boolean) => {
         for (const element of elements) {
           const at = selected.indexOf(element)
@@ -1007,12 +1695,21 @@ export function installElementPicker(
         // The Done button, in this overlay, answers for itself.
         if (!trusted(event) || forOtherChrome(event) || event.target === host) return
         swallow(event)
+        try {
+          win.focus?.()
+        } catch {
+          // Focus may stay in the side panel, which forwards keys via `sendKey`.
+        }
         const pointer = event as MouseEvent
-        if (pointer.button === 0) down = { x: pointer.clientX, y: pointer.clientY }
+        if (pointer.button === 0) {
+          down = { x: pointer.clientX, y: pointer.clientY }
+          tracker.onDown(event)
+        }
       }
       const onMove = (event: Event) => {
         if (!trusted(event)) return
         const pointer = event as MouseEvent
+        hud.dodge(pointer.clientY)
         if (down) {
           const width = pointer.clientX - down.x
           const height = pointer.clientY - down.y
@@ -1027,15 +1724,9 @@ export function installElementPicker(
             return
           }
         }
-        const under =
-          typeof doc.elementFromPoint === "function"
-            ? doc.elementFromPoint(pointer.clientX, pointer.clientY)
-            : null
-        const element = pickable(under ?? event.target)
-        if (element && element !== current) {
-          current = element
-          repaint()
-        }
+        // Freeze hover target while the primary mouse button is pressed below
+        // the marquee threshold so 2–5px click jitter never shifts `current`.
+        tracker.onMove(event, down !== null)
       }
       const onUp = (event: Event) => {
         if (!trusted(event) || forOtherChrome(event) || event.target === host) return
@@ -1043,9 +1734,17 @@ export function installElementPicker(
         if (marquee) {
           const box = marquee
           marquee = null
-          // The click that ends a drag is not a pick.
-          suppressClick = true
-          toggle(elementsInBox(doc, box, accept, room()), true)
+          const hits = elementsInBox(doc, box, accept, room())
+          if (hits.length > 0 || Math.hypot(box.width, box.height) >= EMPTY_DRAG_MIN) {
+            // A real drag ends without firing a single-element click.
+            suppressClick = true
+            tracker.clearDown()
+            toggle(hits, true)
+          } else {
+            // Accidental 7–11px click jitter that enclosed nothing: keep `downTarget`
+            // so the ensuing click picks what the user pressed.
+            paint()
+          }
         }
         down = null
       }
@@ -1054,9 +1753,10 @@ export function installElementPicker(
         swallow(event)
         if (suppressClick) {
           suppressClick = false
+          tracker.clearDown()
           return
         }
-        const element = pickable(event.target) ?? current
+        const element = tracker.resolveClick(event)
         if (!element) return
         const mouse = event as MouseEvent
         if (mouse.altKey) {
@@ -1068,28 +1768,43 @@ export function installElementPicker(
           finish(selected)
         }
       }
-      const onKey = (event: KeyboardEvent) => {
-        if (!trusted(event)) return
-        if (event.key === "Escape") {
-          swallow(event)
+      const handleKey = (input: PickerKeyInput): boolean => {
+        if (input.isComposing) return false
+        const bare = !input.metaKey && !input.ctrlKey && !input.altKey
+        if (input.key === "Escape") {
           finish(null)
-        } else if (event.key === "Enter") {
-          swallow(event)
-          if (selected.length === 0 && current) toggle([current], true)
+          return true
+        }
+        if (input.key === "Enter" && bare) {
+          if (selected.length === 0 && tracker.current) toggle([tracker.current], true)
           if (selected.length > 0) finish(selected)
-        } else if (event.key === "Backspace" || event.key === "Delete") {
-          swallow(event)
+          return true
+        }
+        if ((input.key === "Backspace" || input.key === "Delete") && bare) {
           selected.pop()
           paint()
-        } else if (event.key === "ArrowUp" && current?.parentElement) {
-          swallow(event)
-          if (current.parentElement !== doc.documentElement) current = current.parentElement
-          paint()
-        } else if (event.key === "ArrowDown" && current?.firstElementChild) {
-          swallow(event)
-          current = current.firstElementChild
-          paint()
+          return true
         }
+        if ((input.code === "Space" || input.key === " ") && bare && tracker.current) {
+          // Toggle-select the focused element while stepping with arrows / Tab.
+          toggle([tracker.current])
+          return true
+        }
+        if (
+          (input.code === "KeyA" || input.key === "a" || input.key === "A") &&
+          bare &&
+          tracker.current
+        ) {
+          // Cross-platform WM-safe alternative to Alt/Option-click for selecting all alike.
+          const alike = alikeElements(doc, tracker.current, accept, room() + selected.length)
+          toggle(alike, !selected.includes(tracker.current))
+          return true
+        }
+        return tracker.onKey(input)
+      }
+      const onKey = (event: KeyboardEvent) => {
+        if (!trusted(event)) return
+        if (handleKey(event)) swallow(event)
       }
       done.addEventListener("click", (event) => {
         if (!trusted(event)) return
@@ -1097,7 +1812,6 @@ export function installElementPicker(
         event.stopPropagation()
         if (selected.length > 0) finish(selected)
       })
-      let still = 0
       const onScroll = () => {
         layer.classList.remove("glide")
         paint()
@@ -1124,6 +1838,7 @@ export function installElementPicker(
         win.clearTimeout(timer)
         win.clearTimeout(still)
         if (frame && typeof win.cancelAnimationFrame === "function") win.cancelAnimationFrame(frame)
+        tracker.dispose()
         listen(false)
         host.removeAttribute(POINTING_ATTRIBUTE)
         if (active === handle) active = null
@@ -1137,7 +1852,7 @@ export function installElementPicker(
         if (answer) paint()
         leaveOverlay({ host, root, layer }, answer !== null, () => resolve(answer))
       }
-      const handle = { finish: () => finish(null) }
+      const handle = { finish: () => finish(null), sendKey: handleKey }
       active = handle
       paint()
       listen(true)
@@ -1151,7 +1866,7 @@ export function installElementPicker(
       return interact<NonNullable<PickResult>>({
         hint,
         timeoutMs,
-        render: (layer, current) => draw(layer, current),
+        render: (layer, current, meta) => draw(layer, current, meta),
         choose: (element, more) => {
           const described = describeHeld(idFor(element))
           // An element that left the page under the click: keep pointing.
@@ -1165,9 +1880,10 @@ export function installElementPicker(
       let anchor: Element | null = preset?.element.isConnected ? preset.element : null
       return interact<NonNullable<MeasureResult>>({
         hint: anchor ? anchorHint : hint,
+        tone: "measure",
         timeoutMs,
-        render: (layer, current) =>
-          anchor ? drawMeasure(layer, anchor, current) : draw(layer, current),
+        render: (layer, current, meta) =>
+          anchor ? drawMeasure(layer, anchor, current) : draw(layer, current, meta),
         choose: (element, more, say) => {
           if (!anchor) {
             anchor = element
@@ -1214,10 +1930,8 @@ export function installElementPicker(
       return new Promise<AdjustResult>((resolve) => {
         const { host, root, layer } = overlay()
         host.setAttribute(POINTING_ATTRIBUTE, "1")
-        const bar = doc.createElement("div")
-        bar.className = "hint"
-        bar.setAttribute("role", "status")
-        root.appendChild(bar)
+        const hud = createHintBar("adjust")
+        root.appendChild(hud.bar)
         const render = () => {
           draw(layer, element)
           const rect = element.getBoundingClientRect()
@@ -1232,7 +1946,7 @@ export function installElementPicker(
             handle.style.top = `${y}px`
             layer.appendChild(handle)
           }
-          bar.textContent = `${hint}  ·  ${adjustStatus(state, spacing, labels)}`
+          hud.setText(`${adjustStatus(state, spacing, labels)} · ${hint}`)
         }
         const show = (next: AdjustState) => {
           state = next
@@ -1250,14 +1964,21 @@ export function installElementPicker(
         const onDown = (event: Event) => {
           if (!trusted(event) || forOtherChrome(event)) return
           swallow(event)
+          try {
+            win.focus?.()
+          } catch {
+            // Focus may stay in the side panel, which forwards keys via `sendKey`.
+          }
           const pointer = event as PointerEvent
           const zone = resizeZone(element.getBoundingClientRect(), pointer.clientX, pointer.clientY)
           drag = zone ? { zone, x: pointer.clientX, y: pointer.clientY, from: state } : null
         }
         const onMove = (event: Event) => {
-          if (!trusted(event) || !drag) return
-          swallow(event)
+          if (!trusted(event)) return
           const pointer = event as PointerEvent
+          hud.dodge(pointer.clientY)
+          if (!drag) return
+          swallow(event)
           show({
             ...state,
             ...resize(drag.from, drag.zone, pointer.clientX - drag.x, pointer.clientY - drag.y),
@@ -1268,22 +1989,38 @@ export function installElementPicker(
           swallow(event)
           drag = null
         }
-        const onKey = (event: KeyboardEvent) => {
-          if (!trusted(event)) return
-          if (event.key === "Escape") {
-            swallow(event)
+        const handleKey = (input: PickerKeyInput): boolean => {
+          if (input.isComposing) return false
+          const noCmd = !input.metaKey && !input.ctrlKey
+          if (input.key === "Escape") {
             finish(false)
-          } else if (event.key === "Enter") {
-            swallow(event)
+            return true
+          }
+          if (input.key === "Enter" && noCmd && !input.altKey) {
             finish(true)
-          } else if (event.key === "p" || event.key === "P") {
-            swallow(event)
+            return true
+          }
+          if (noCmd && (input.code === "KeyP" || input.key === "p" || input.key === "P")) {
+            // `code === "KeyP"` works even under macOS Option+P (`π`) or active IME.
             spacing = spacing === "margin" ? "padding" : "margin"
             render()
-          } else if (isNudgeKey(event.key)) {
-            swallow(event)
-            show(nudge(state, event.key, { spacing, shrink: event.altKey, big: event.shiftKey }))
+            return true
           }
+          if (noCmd && isNudgeKey(input.key)) {
+            show(
+              nudge(state, input.key, {
+                spacing,
+                shrink: Boolean(input.altKey),
+                big: Boolean(input.shiftKey),
+              })
+            )
+            return true
+          }
+          return false
+        }
+        const onKey = (event: KeyboardEvent) => {
+          if (!trusted(event)) return
+          if (handleKey(event)) swallow(event)
         }
         const onScroll = () => render()
         const listeners: [string, EventListener][] = [
@@ -1322,7 +2059,7 @@ export function installElementPicker(
           else element.setAttribute("style", before)
           resolve(changes)
         }
-        const handle = { finish: () => finish(false), keep: () => finish(true) }
+        const handle = { finish: () => finish(false), keep: () => finish(true), sendKey: handleKey }
         active = handle
         render()
         for (const [type, listener] of listeners) win.addEventListener(type, listener, true)
@@ -1333,6 +2070,10 @@ export function installElementPicker(
       if (!active?.keep) return false
       active.keep()
       return true
+    },
+
+    sendKey(input) {
+      return active?.sendKey ? active.sendKey(input) : false
     },
 
     showMeasurement(fromId, toId) {
@@ -1449,11 +2190,9 @@ export function installElementPicker(
       const { host, root } = overlay()
       // The page becomes editable as a whole; the hint is not part of it.
       host.setAttribute("contenteditable", "false")
-      const bar = doc.createElement("div")
-      bar.className = "hint"
-      bar.setAttribute("role", "status")
-      bar.textContent = hint
-      root.appendChild(bar)
+      const hud = createHintBar("text")
+      hud.setText(hint)
+      root.appendChild(hud.bar)
       editing = { session: startTextEditing(doc), host }
       return true
     },

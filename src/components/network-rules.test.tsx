@@ -241,6 +241,20 @@ describe("NetworkRules", () => {
     expect(await screen.findByTestId("rules-notice")).toHaveTextContent("rulesImportInvalid")
     click.mockRestore()
   })
+
+  it("reports data-applied='failed' instead of 'applied' when a rule command fails (F09)", async () => {
+    const h = harness({ library: LIBRARY })
+    h.api.networkRuleCommand = async () => {
+      throw new Error("script sync failed")
+    }
+    expand()
+    await screen.findByTestId("rules-groups")
+    fireEvent.click(screen.getByTestId("rules-group-enabled"))
+    await waitFor(() =>
+      expect(screen.getByTestId("rules-apply-state")).toHaveAttribute("data-applied", "failed")
+    )
+    expect(await screen.findByTestId("rules-notice")).toHaveTextContent("rulesErrorWorker")
+  })
 })
 
 describe("parseHeaderLines", () => {

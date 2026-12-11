@@ -14,6 +14,7 @@
 
 import type { BrowserTranscriptV1 } from "@cognia/companion-client"
 import type { SiteAnswer } from "./agent/site-permissions"
+import type { CaptureRequest } from "./capture/capture-request"
 import type { PageCapture, PageCaptureOptions } from "./capture/page-capture"
 import type { DesignOverlayState, PageView } from "./inspect/design-overlay"
 import type { ToolbarAction, ToolbarState } from "./inspect/page-toolbar"
@@ -22,6 +23,7 @@ import type { DevSnapshot } from "./inspect/dev-report"
 import type { A11yAudit } from "./inspect/a11y-audit"
 import type { DesignTokens } from "./inspect/design-tokens"
 import type { ElementBox, ElementDescription, ElementEdits } from "./inspect/element-context"
+import type { PickerKeyInput } from "./inspect/element-picker"
 import type { MeasureResult } from "./inspect/measure"
 import type { Shape } from "./panel/annotations"
 import type { PagePerformance } from "./inspect/page-performance"
@@ -161,6 +163,11 @@ export interface BrowserApi {
 
   /** Hold a port to the worker while the panel is open. */
   connectPanel(): PanelPort
+  /**
+   * Claim the pending capture handoff for this panel's window from the worker,
+   * consuming it atomically so no second window or duplicate mount receives it.
+   */
+  claimCaptureRequest(): Promise<CaptureRequest | null>
   /** Start, stop, share, rename or remove a recording; the worker is the only writer. */
   recordingCommand(command: RecordingCommand): Promise<unknown>
   /** Change the saved request rules; the worker is their only writer (ADR-0242). */
@@ -174,6 +181,12 @@ export interface BrowserApi {
    * did not confirm. The worker keeps the answer on the session.
    */
   retryHostStop(sessionId: string): Promise<void>
+  /**
+   * Explicitly resume a paused conversation from the side panel. Restores
+   * browser control permission in the worker without restarting any cancelled
+   * Host task.
+   */
+  resumeAgentSession(sessionId: string): Promise<void>
 
   // ── Inspecting the page (element picker, bug context, design checks) ──
   //
@@ -264,6 +277,11 @@ export interface BrowserApi {
    * running on the page yet.
    */
   cancelPick(tabId: number): Promise<boolean>
+  /**
+   * Forward a keyboard action from the side panel into an active pick,
+   * measurement or adjustment pass on `tabId`.
+   */
+  sendPickerKey?(tabId: number, input: PickerKeyInput): Promise<boolean>
   /** Preview edits on a picked element; false when it is no longer on the page. */
   previewElementEdits(tabId: number, elementId: string, edits: ElementEdits): Promise<boolean>
   /** Put a picked element back as the page had it. */
@@ -353,6 +371,8 @@ export const STORAGE_KEYS = {
 export const SESSION_KEYS = {
   /** The unsent capture and its instruction (`drafts.ts`). */
   draft: "cognia.draft.v1",
+  /** Lightweight draft edits persisted immediately on change (`drafts.ts`, U04). */
+  draftEdits: "cognia.draftEdits.v1",
   /** The device socket's state, written by the worker for the panel. */
   socketState: "cognia.socketState.v1",
   /** When the Host last said a submission moved; the panel refreshes on change. */

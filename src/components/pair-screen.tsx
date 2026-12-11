@@ -28,6 +28,8 @@ export interface PairScreenProps {
    */
   disconnected?: boolean
   onSubmit: (code: string) => void
+  /** Retry saving a pairing that Host already registered when local storage failed. */
+  onRetrySave?: () => void
   onLocalMode?: () => void
 }
 
@@ -47,6 +49,10 @@ function failureMessage(api: BrowserApi, failure: PairFailure): string {
       return api.message("pairVersionMismatch")
     case "permission_denied":
       return api.message("pairPermissionDenied")
+    case "permission_failed":
+      return api.message("pairPermissionFailed")
+    case "save_failed":
+      return api.message("pairSaveFailed")
     case "invalid":
       // By reason, never the decoder's own message: that is an English
       // diagnostic, and "expired", "names another machine" and "damaged in
@@ -82,6 +88,7 @@ export function PairScreen({
   failure,
   disconnected = false,
   onSubmit,
+  onRetrySave,
   onLocalMode,
 }: PairScreenProps) {
   const [code, setCode] = useState("")
@@ -152,7 +159,21 @@ export function PairScreen({
       </Button>
       {failure ? (
         <Alert variant="destructive" data-testid="pair-failure">
-          <AlertDescription>{failureMessage(api, failure)}</AlertDescription>
+          <AlertDescription className="space-y-2">
+            <p>{failureMessage(api, failure)}</p>
+            {failure.code === "save_failed" && onRetrySave ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={busy}
+                onClick={onRetrySave}
+                data-testid="pair-retry-save"
+              >
+                {api.message("pairRetrySave")}
+              </Button>
+            ) : null}
+          </AlertDescription>
         </Alert>
       ) : null}
     </form>

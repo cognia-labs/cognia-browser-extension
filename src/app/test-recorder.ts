@@ -9,11 +9,25 @@ import { defineUnlistedScript } from "wxt/utils/define-unlisted-script"
 import { installTestRecorder } from "@ext/src/lib/recordings/recorder"
 
 export default defineUnlistedScript(() => {
-  const install = (synthetic: boolean, held: boolean) =>
+  const install = (
+    synthetic: boolean,
+    held: boolean,
+    meta?: { recordingId?: string; generation?: number }
+  ) =>
     installTestRecorder({
       win: window,
-      send: (step) => void chrome.runtime.sendMessage({ kind: "cognia-recording-step", step }),
-      stop: () => void chrome.runtime.sendMessage({ kind: "cognia-recording-stop" }),
+      send: (step, stepMeta) =>
+        void chrome.runtime.sendMessage({
+          kind: "cognia-recording-step",
+          step,
+          ...(stepMeta?.recordingId ? { recordingId: stepMeta.recordingId } : {}),
+          ...(stepMeta?.generation !== undefined ? { generation: stepMeta.generation } : {}),
+        }),
+      stop: (recordingId) =>
+        void chrome.runtime.sendMessage({
+          kind: "cognia-recording-stop",
+          ...(recordingId ? { recordingId } : {}),
+        }),
       labels: {
         recording: chrome.i18n.getMessage("recorderBadgeRecording"),
         check: chrome.i18n.getMessage("recorderBadgeCheck"),
@@ -22,18 +36,28 @@ export default defineUnlistedScript(() => {
         stop: chrome.i18n.getMessage("recorderBadgeStop"),
       },
       held,
+      ...(meta?.recordingId !== undefined ? { recordingId: meta.recordingId } : {}),
+      ...(meta?.generation !== undefined ? { generation: meta.generation } : {}),
       ...(synthetic ? { trusted: () => true } : {}),
     })
   // The worker knows the tab records: a held recorder it finds is confirmed.
-  globalThis.__cogniaStartTestRecorder = (synthetic) => {
-    install(synthetic, false).confirm(synthetic)
+  globalThis.__cogniaStartTestRecorder = (synthetic, recordingId, generation) => {
+    const meta = {
+      ...(recordingId !== undefined ? { recordingId } : {}),
+      ...(generation !== undefined ? { generation } : {}),
+    }
+    install(synthetic, false, meta).confirm(synthetic, meta)
     return true
   }
   const recorder = install(false, true)
   void chrome.runtime.sendMessage({ kind: "cognia-recording-ask" }).then(
-    (answer: { synthetic?: unknown } | null) => {
-      if (answer && typeof answer === "object") recorder.confirm(answer.synthetic === true)
-      else recorder.discard()
+    (answer: { synthetic?: unknown; recordingId?: unknown; generation?: unknown } | null) => {
+      if (answer && typeof answer === "object") {
+        recorder.confirm(answer.synthetic === true, {
+          ...(typeof answer.recordingId === "string" ? { recordingId: answer.recordingId } : {}),
+          ...(typeof answer.generation === "number" ? { generation: answer.generation } : {}),
+        })
+      } else recorder.discard()
     },
     () => recorder.discard()
   )

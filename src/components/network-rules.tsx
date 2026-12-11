@@ -604,7 +604,9 @@ export function NetworkRules({
   const [library, setLibrary] = useState<RuleLibrary>({ v: 1, groups: [] })
   const [agent, setAgent] = useState<AgentRuleSets>({})
   const [status, setStatus] = useState<RuleSyncStatus | null>(null)
-  const [busy, setBusy] = useState(false)
+  const [pendingCount, setPendingCount] = useState(0)
+  const [applyFailed, setApplyFailed] = useState(false)
+  const busy = pendingCount > 0
   const [notice, setNotice] = useState<string | null>(null)
   const [name, setName] = useState("")
   const [sites, setSites] = useState("")
@@ -634,7 +636,8 @@ export function NetworkRules({
 
   const run = useCallback(
     (command: RuleCommand) => {
-      setBusy(true)
+      setPendingCount((count) => count + 1)
+      setApplyFailed(false)
       setNotice(null)
       void api
         .networkRuleCommand(command)
@@ -642,9 +645,12 @@ export function NetworkRules({
           (result) => {
             if (!result.ok) setNotice(errorText(result.error, message))
           },
-          () => setNotice(message("rulesErrorWorker"))
+          () => {
+            setApplyFailed(true)
+            setNotice(message("rulesErrorWorker"))
+          }
         )
-        .finally(() => setBusy(false))
+        .finally(() => setPendingCount((count) => Math.max(0, count - 1)))
     },
     [api, message]
   )
@@ -686,6 +692,14 @@ export function NetworkRules({
       hint={message("rulesHint")}
       active={agentRules.length > 0}
     >
+      <div
+        className="sr-only"
+        data-testid="rules-apply-state"
+        data-applied={busy ? "pending" : applyFailed ? "failed" : "applied"}
+        aria-live="polite"
+      >
+        {busy ? message("rulesApplying") : ""}
+      </div>
       {status?.needsDnr ? (
         <div className="space-y-1 rounded-lg bg-muted/50 p-2" data-testid="rules-needs-dnr">
           <p className="text-[11px]">{message("rulesNeedsDnr")}</p>

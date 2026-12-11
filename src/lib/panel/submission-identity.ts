@@ -15,12 +15,59 @@
  */
 import { sha256Hex } from "../attachment-upload"
 
+export type PendingSubmissionReceipt = "unknown" | "host_unavailable" | "accepted"
+
 export interface PendingSubmission {
   /** SHA-256 of the request and its attachments, hex. */
   digest: string
+  /** Logical submission id for this user action. */
   submissionId: string
+  /**
+   * Idempotency-Key for the current attempt. Reused while the attempt's outcome
+   * is unknown; advanced to a fresh UUID under the same `submissionId` only
+   * after an explicit `host_unavailable` receipt.
+   */
+  attemptKey: string
+  receipt: PendingSubmissionReceipt
+  /** Pairing identity (`baseUrl#deviceId`), so records never cross Hosts. */
+  owner?: string
+  /** True only in memory when parsed from an older record lacking `attemptKey`/`receipt`. */
+  legacy?: boolean
   savedAt: number
 }
+
+/** Stable identifier for the paired Host/device a pending submission belongs to. */
+export function pairingOwnerOf(pairing: { baseUrl: string; deviceId: string }): string {
+  return `${pairing.baseUrl}#${pairing.deviceId}`
+}
+
+/** Whether a pending submission belongs to `owner` (legacy records without `owner` match). */
+export function isPendingForOwner(
+  pending: Pick<PendingSubmission, "owner">,
+  owner: string
+): boolean {
+  return !pending.owner || pending.owner === owner
+}
+
+/** Body-less representation persisted to `chrome.storage.local`. */
+export function serializePendingSubmission(
+  record: PendingSubmission
+): Omit<PendingSubmission, "legacy"> {
+  return {
+    digest: record.digest,
+    submissionId: record.submissionId,
+    attemptKey: record.attemptKey,
+    receipt: record.receipt,
+    ...(record.owner ? { owner: record.owner } : {}),
+    savedAt: record.savedAt,
+  }
+}
+
+const VALID_RECEIPTS = new Set<PendingSubmissionReceipt>([
+  "unknown",
+  "host_unavailable",
+  "accepted",
+])
 
 /** A lost response older than this is not retried under the same id. */
 export const PENDING_SUBMISSION_TTL_MS = 24 * 60 * 60 * 1000
@@ -69,5 +116,35 @@ export function parsePendingSubmission(value: unknown, now: number): PendingSubm
   )
     return null
   if (now - record.savedAt > PENDING_SUBMISSION_TTL_MS || record.savedAt > now + 60_000) return null
-  return { digest: record.digest, submissionId: record.submissionId, savedAt: record.savedAt }
+  const hasAttempt = record.attemptKey !== undefined
+  const hasReceipt = record.receipt !== undefined
+  if (!hasAttempt && !hasReceipt) {
+    // Legacy body-less record written before attemptKey/receipt tracking.
+    return {
+      digest: record.digest,
+      submissionId: record.submissionId,
+      attemptKey: record.submissionId,
+      receipt: "unknown",
+      legacy: true,
+      savedAt: record.savedAt,
+    }
+  }
+  if (
+    typeof record.attemptKey !== "string" ||
+    record.attemptKey.length === 0 ||
+    typeof record.receipt !== "string" ||
+    !VALID_RECEIPTS.has(record.receipt as PendingSubmissionReceipt)
+  ) {
+    return null
+  }
+  const owner =
+    typeof record.owner === "string" && record.owner.length > 0 ? record.owner : undefined
+  return {
+    digest: record.digest,
+    submissionId: record.submissionId,
+    attemptKey: record.attemptKey,
+    receipt: record.receipt as PendingSubmissionReceipt,
+    ...(owner ? { owner } : {}),
+    savedAt: record.savedAt,
+  }
 }

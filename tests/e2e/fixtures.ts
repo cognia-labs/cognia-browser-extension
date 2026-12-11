@@ -153,10 +153,30 @@ export async function requestCapture(
   mode: "auto" | "selection" | "page"
 ): Promise<void> {
   await worker.evaluate(
-    async ([key, request]) => {
-      await chrome.storage.local.set({ [key as string]: request })
+    async ([key, tabId, mode]) => {
+      const tab = await chrome.tabs.get(tabId as number).catch(() => null)
+      const handoff = {
+        requestId: crypto.randomUUID(),
+        tabId,
+        mode,
+        requestedAt: Date.now(),
+        ...(tab?.windowId !== undefined ? { windowId: tab.windowId } : {}),
+        ...(tab?.url && /^https?:\/\//.test(tab.url) ? { pageUrl: tab.url } : {}),
+      }
+      const existing = ((await chrome.storage.session.get(key as string))[key as string] ?? []) as {
+        windowId?: number
+      }[]
+      const next = [
+        ...existing.filter((entry) =>
+          handoff.windowId === undefined
+            ? entry.windowId !== undefined
+            : entry.windowId !== handoff.windowId
+        ),
+        handoff,
+      ]
+      await chrome.storage.session.set({ [key as string]: next })
     },
-    ["cognia.captureRequest.v1", { tabId, mode, requestedAt: Date.now() }] as const
+    ["cognia.captureHandoffs.v1", tabId, mode] as const
   )
 }
 

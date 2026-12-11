@@ -16,6 +16,7 @@ import type { AgentPermissionMessage } from "./agent/site-permissions"
 import { blobToBase64, browserImageDeps, browserImageOps, dataUrlToBlob } from "./agent/image-ops"
 import { pageScrollMetrics, pageScrollTo } from "./agent/page-functions"
 import { PANEL_PORT, type BrowserApi, type PermissionRequest, type TabRef } from "./browser-api"
+import { parseCaptureRequest } from "./capture/capture-request"
 import { isYouTubeWatchUrl, readYouTubeTranscript } from "./capture/youtube-transcript"
 import { pageDesignOverlay, pageViewAfterPaint } from "./inspect/design-overlay"
 import { isToolbarMessage, pageToolbar, pageToolbarHidden } from "./inspect/page-toolbar"
@@ -23,7 +24,7 @@ import { compareWithMock, type PixelCanvas } from "./inspect/design-diff"
 import { mainDevRecording, mainDevSnapshot } from "./inspect/dev-report"
 import { PICK_TIMEOUT_MS } from "./inspect/element-context"
 import { mainFrameworkSource } from "./inspect/framework-source"
-import type { PickResult } from "./inspect/element-picker"
+import type { PickerKeyInput, PickResult } from "./inspect/element-picker"
 import { mainPagePerformance } from "./inspect/page-performance"
 import { mainRequestMocks } from "./inspect/request-mocks"
 import type { RuleCommandResult } from "./network-rules/store"
@@ -339,6 +340,15 @@ export function createChromeBrowserApi(): BrowserApi {
       }
     },
 
+    async claimCaptureRequest() {
+      const win = await chrome.windows.getCurrent().catch(() => null)
+      const result: unknown = await chrome.runtime.sendMessage({
+        kind: "cognia-capture-claim",
+        ...(win?.id !== undefined ? { windowId: win.id } : {}),
+      })
+      return parseCaptureRequest(result)
+    },
+
     async recordingCommand(command) {
       const result: unknown = await chrome.runtime.sendMessage({
         kind: "cognia-recordings",
@@ -374,6 +384,17 @@ export function createChromeBrowserApi(): BrowserApi {
         action: "stop-host-task",
         session,
       }),
+    async resumeAgentSession(session) {
+      if (
+        (await chrome.runtime.sendMessage({
+          kind: "cognia-agent-control",
+          session,
+          action: "resume",
+        })) !== true
+      ) {
+        throw new Error("browser_agent_resume_failed")
+      }
+    },
 
     async pickElement(tabId, hint) {
       await injectPicker(tabId)
@@ -624,6 +645,15 @@ export function createChromeBrowserApi(): BrowserApi {
       const [injected] = await chrome.scripting.executeScript({
         target: { tabId },
         func: () => globalThis.__cogniaPicker?.cancel() ?? false,
+      })
+      return injected?.result === true
+    },
+
+    async sendPickerKey(tabId, input) {
+      const [injected] = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: (key: PickerKeyInput) => globalThis.__cogniaPicker?.sendKey(key) ?? false,
+        args: [input],
       })
       return injected?.result === true
     },

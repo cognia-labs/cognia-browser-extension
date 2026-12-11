@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
-import { buildNotices } from "./build-notices.mjs"
+import { buildNotices, resolveSourceRevision } from "./build-notices.mjs"
 
 async function fixture(run) {
   const root = await mkdtemp(join(tmpdir(), "cognia-notices-"))
@@ -109,4 +109,39 @@ test("blank installed notices and exact-version fallbacks fail closed", async ()
       /Missing license notice: react@19.3.1/
     )
   })
+})
+
+test("D05: resolves source revision outside Git from GitHub archive folder name or COGNIA_SOURCE_REVISION, even inside an unrelated parent Git repo", async () => {
+  const sha = "d".repeat(40)
+  const base = await mkdtemp(join(tmpdir(), "cognia-unpacked-"))
+  try {
+    // Initialize an unrelated parent Git repo to verify unpacked subdirs NEVER
+    // silently inherit the parent repo's commit SHA.
+    const { execFileSync } = await import("node:child_process")
+    execFileSync("git", ["init"], { cwd: base, stdio: "ignore" })
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: base })
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: base })
+    await writeFile(join(base, "README.md"), "parent repo")
+    execFileSync("git", ["add", "README.md"], { cwd: base })
+    execFileSync("git", ["commit", "-m", "init"], { cwd: base, stdio: "ignore" })
+
+    const archiveDir = join(base, `cognia-browser-extension-${sha}`)
+    await mkdir(archiveDir)
+    assert.deepEqual(resolveSourceRevision(archiveDir, {}), {
+      revision: sha,
+      dirty: false,
+      sourceState: "unpacked source archive",
+    })
+
+    const renamedDir = join(base, "renamed-source")
+    await mkdir(renamedDir)
+    assert.deepEqual(resolveSourceRevision(renamedDir, { COGNIA_SOURCE_REVISION: sha }), {
+      revision: sha,
+      dirty: false,
+      sourceState: "unpacked source archive",
+    })
+    assert.throws(() => resolveSourceRevision(renamedDir, {}), /COGNIA_SOURCE_REVISION/)
+  } finally {
+    await rm(base, { recursive: true, force: true })
+  }
 })

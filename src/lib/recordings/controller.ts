@@ -26,13 +26,21 @@ import {
 
 export interface RecordingBrowser {
   tabInfo(tabId: number): Promise<{ url: string; title: string } | null>
-  /** Put the recorder into the tab's page; `synthetic` also takes events the page did not get from a person. */
-  injectRecorder(tabId: number, options: { synthetic: boolean }): Promise<void>
+  /**
+   * Put the recorder into the tab's page; `synthetic` also takes events the
+   * page did not get from a person. Returns `false` when the page could not
+   * start the recorder (treated as an injection failure).
+   */
+  injectRecorder(
+    tabId: number,
+    options: { synthetic: boolean; recordingId?: string; generation?: number }
+  ): Promise<boolean | void>
   /**
    * Take the recorder out of the tab's page. Answers the steps it had not
-   * sent yet — typing still settling — for the worker to keep.
+   * sent yet — typing still settling — for the worker to keep. When
+   * `expectedRecordingId` is supplied, only that recording's recorder is removed.
    */
-  removeRecorder(tabId: number): Promise<unknown[] | void>
+  removeRecorder(tabId: number, expectedRecordingId?: string): Promise<unknown[] | void>
   /** Whether the extension may run scripts on pages matching `pattern`. */
   hasOrigin(pattern: string): Promise<boolean>
   /**
@@ -83,9 +91,12 @@ export function isRecordingCommandMessage(value: unknown): value is RecordingCom
   )
 }
 
-export function isRecordingStepMessage(
-  value: unknown
-): value is { kind: "cognia-recording-step"; step: unknown } {
+export function isRecordingStepMessage(value: unknown): value is {
+  kind: "cognia-recording-step"
+  step: unknown
+  recordingId?: string
+  generation?: number
+} {
   return (
     !!value &&
     typeof value === "object" &&
@@ -101,7 +112,9 @@ export function isRecordingAskMessage(value: unknown): value is { kind: "cognia-
   )
 }
 
-export function isRecordingStopMessage(value: unknown): value is { kind: "cognia-recording-stop" } {
+export function isRecordingStopMessage(
+  value: unknown
+): value is { kind: "cognia-recording-stop"; recordingId?: string } {
   return (
     !!value &&
     typeof value === "object" &&
@@ -125,6 +138,13 @@ export function createRecordings(deps: RecordingsDeps) {
     const run = queue.then(work)
     queue = run.catch(() => undefined)
     return run
+  }
+  /** Monotonic per-tab generation across start, stop, and navigation installs. */
+  const tabGeneration = new Map<number, number>()
+  const bumpTabGeneration = (tabId: number) => {
+    const next = (tabGeneration.get(tabId) ?? 0) + 1
+    tabGeneration.set(tabId, next)
+    return next
   }
   const all = async () => parseRecordings(await local.get(RECORDINGS_KEY))
   const active = async () => ((await session.get<Active>(ACTIVE_RECORDINGS_KEY)) ?? {}) as Active
@@ -154,13 +174,16 @@ export function createRecordings(deps: RecordingsDeps) {
   }
 
   /** The steps a page had not sent yet, or none once it has taken too long to say. */
-  async function tailOf(tabId: number): Promise<RecordedStep[]> {
+  async function tailOf(tabId: number, expectedRecordingId?: string): Promise<RecordedStep[]> {
     let timer: ReturnType<typeof setTimeout> | undefined
     const late = new Promise<undefined>((resolve) => {
       timer = setTimeout(() => resolve(undefined), STOP_TAIL_MS)
     })
     try {
-      const left = await Promise.race([browser.removeRecorder(tabId).catch(() => undefined), late])
+      const left = await Promise.race([
+        browser.removeRecorder(tabId, expectedRecordingId).catch(() => undefined),
+        late,
+      ])
       return Array.isArray(left)
         ? left.map(cleanStep).filter((step): step is RecordedStep => step !== null)
         : []
@@ -180,7 +203,10 @@ export function createRecordings(deps: RecordingsDeps) {
       .filter(([, id]) => id === recordingId)
       .map(([tabId]) => Number(tabId))
     const tail: RecordedStep[] = []
-    for (const tabId of tabIds) tail.push(...(await tailOf(tabId)))
+    for (const tabId of tabIds) {
+      bumpTabGeneration(tabId)
+      tail.push(...(await tailOf(tabId, recordingId)))
+    }
     for (const tabId of tabIds) delete tabs[String(tabId)]
     await session.set(ACTIVE_RECORDINGS_KEY, tabs)
     const recordings = await all()
@@ -223,6 +249,24 @@ export function createRecordings(deps: RecordingsDeps) {
           ...(options.byAgent && options.sessionId ? { sharedWith: [options.sessionId] } : {}),
           steps: [],
         }
+        // Register scripts and verify injection BEFORE modifying recording
+        // history or marking the tab active: a failed or false start stays
+        // retryable and never evicts or pollutes saved recordings.
+        const generation = bumpTabGeneration(tabId)
+        await syncScripts([tabId]).catch(() => undefined)
+        try {
+          const ok = await browser.injectRecorder(tabId, {
+            synthetic: options.byAgent,
+            recordingId: recording.id,
+            generation,
+          })
+          if (ok === false) throw new Error("the recorder could not be started")
+        } catch (error) {
+          bumpTabGeneration(tabId)
+          await browser.removeRecorder(tabId, recording.id).catch(() => undefined)
+          await syncScripts().catch(() => undefined)
+          throw error instanceof Error ? error : new Error("the recorder could not be put in")
+        }
         // The oldest go when there are too many; one still recording stays.
         const recordingIds = new Set(Object.values(tabs))
         const kept = [recording, ...recordings]
@@ -232,36 +276,34 @@ export function createRecordings(deps: RecordingsDeps) {
           kept.splice(index, 1)
         }
         await write(kept)
-        // The tab is said to be recording — to the panel, which then offers
-        // Stop and so invites the next click or load — only once it is: the
-        // recorder registered for the tab's site at `document_start`, so a load
-        // that starts at once meets it, and put into the page already open.
-        // Published first, the panel showed Stop while neither was in place,
-        // and a page opened in that moment was not recorded at all.
-        await syncScripts([tabId]).catch(() => undefined)
-        let injected: unknown = null
-        await browser
-          .injectRecorder(tabId, { synthetic: options.byAgent })
-          .catch((error: unknown) => {
-            injected = error ?? new Error("the recorder could not be put in")
-          })
-        // Recording either way: a page that could not take the recorder now
-        // gets it at its next load. Steps the recorder sends meanwhile wait in
-        // the queue behind this, so they find the tab recording.
+        // Steps the recorder sent during injection wait in `serialize` behind
+        // this, so they find both the saved recording and the active entry.
         tabs[String(tabId)] = recording.id
         await session.set(ACTIVE_RECORDINGS_KEY, tabs)
-        if (injected) throw injected
         return summaryOf(recording)
       })
     },
 
     stop: (recordingId: string) => serialize(() => finish(recordingId)),
 
-    /** Stop whatever the tab records into. */
-    stopTab(tabId: number) {
+    /** Stop whatever the tab records into (optionally matching one recording id). */
+    stopTab(tabId: number, expectedRecordingId?: string) {
       return serialize(async () => {
         const id = (await active())[String(tabId)]
-        return id ? finish(id) : null
+        if (!id) return null
+        if (expectedRecordingId && id !== expectedRecordingId) return null
+        return finish(id)
+      })
+    },
+
+    /** Stop an active agent recording on `tabId` only if it belongs to `sessionId`. */
+    stopSessionTab(sessionId: string, tabId: number) {
+      return serialize(async () => {
+        const id = (await active())[String(tabId)]
+        if (!id) return null
+        const recording = (await all()).find((entry) => entry.id === id)
+        if (!recording || !recording.byAgent || recording.sessionId !== sessionId) return null
+        return finish(id)
       })
     },
 
@@ -280,13 +322,28 @@ export function createRecordings(deps: RecordingsDeps) {
       })
     },
 
-    /** A step from the recorder in a tab; dropped unless that tab is recording. */
-    step(tabId: number | undefined, input: unknown) {
+    /** A step from the recorder in a tab; dropped unless that tab is recording it. */
+    step(
+      tabId: number | undefined,
+      input: unknown,
+      meta?: { recordingId?: string; generation?: number }
+    ) {
       return serialize(async () => {
         if (tabId === undefined) return false
         const id = (await active())[String(tabId)]
+        if (!id) return false
+        if (meta?.recordingId && meta.recordingId !== id) return false
+        // Reject delayed steps from an older document generation on this tab (F05).
+        const currentGen = tabGeneration.get(tabId)
+        if (
+          meta?.generation !== undefined &&
+          currentGen !== undefined &&
+          meta.generation < currentGen
+        ) {
+          return false
+        }
         const step = cleanStep(input)
-        if (!id || !step) return false
+        if (!step) return false
         const recordings = await all()
         const recording = recordings.find((entry) => entry.id === id)
         if (!recording) return false
@@ -300,27 +357,68 @@ export function createRecordings(deps: RecordingsDeps) {
      * A tab finished loading. The registered recorder is usually in already;
      * this puts it back where it could not be (a site it is not registered
      * for yet), and follows the tab to that site for the next load.
+     *
+     * Re-verifies ownership after the asynchronous injection so a late load
+     * cannot reinstall listeners/badge after Stop or mix into a new Start.
      */
     async tabLoaded(tabId: number) {
-      const id = (await active())[String(tabId)]
-      if (!id) return
-      const recording = (await all()).find((entry) => entry.id === id)
-      await browser
-        .injectRecorder(tabId, { synthetic: recording?.byAgent === true })
-        .catch(() => undefined)
-      await serialize(() => syncScripts()).catch(() => undefined)
+      const snapshot = await serialize(async () => {
+        const id = (await active())[String(tabId)]
+        if (!id) return null
+        const recording = (await all()).find((entry) => entry.id === id)
+        if (!recording) return null
+        // Share the recording's current tab generation with `askFor` so a
+        // fallback `tabLoaded` after a `document_start` install never invalidates
+        // steps from the already-running recorder on the same recording (F05).
+        const generation = tabGeneration.get(tabId) ?? bumpTabGeneration(tabId)
+        return {
+          recordingId: id,
+          synthetic: recording.byAgent === true,
+          generation,
+        }
+      })
+      if (!snapshot) return
+      const ok = await browser
+        .injectRecorder(tabId, {
+          synthetic: snapshot.synthetic,
+          recordingId: snapshot.recordingId,
+          generation: snapshot.generation,
+        })
+        .catch(() => false)
+      await serialize(async () => {
+        const currentId = (await active())[String(tabId)]
+        if (
+          currentId !== snapshot.recordingId ||
+          tabGeneration.get(tabId) !== snapshot.generation
+        ) {
+          // Stopped (or replaced by a newer recording) while injection was in
+          // flight: tear down the stale recorder if it landed, never touching
+          // any newer recording's instance or appending late steps.
+          if (ok !== false) {
+            await browser.removeRecorder(tabId, snapshot.recordingId).catch(() => undefined)
+          }
+          return
+        }
+        await syncScripts().catch(() => undefined)
+      }).catch(() => undefined)
     },
 
     /**
      * The registered recorder asking, at `document_start`, whether its tab is
      * recording: how to start if so, null otherwise.
      */
-    async askFor(tabId: number | undefined): Promise<{ synthetic: boolean } | null> {
+    async askFor(
+      tabId: number | undefined
+    ): Promise<{ synthetic: boolean; recordingId: string; generation: number } | null> {
       if (tabId === undefined) return null
-      const id = (await active())[String(tabId)]
-      if (!id) return null
-      const recording = (await all()).find((entry) => entry.id === id)
-      return recording ? { synthetic: recording.byAgent } : null
+      return serialize(async () => {
+        const id = (await active())[String(tabId)]
+        if (!id) return null
+        const recording = (await all()).find((entry) => entry.id === id)
+        if (!recording) return null
+        const generation = tabGeneration.get(tabId) ?? bumpTabGeneration(tabId)
+        return { synthetic: recording.byAgent, recordingId: id, generation }
+      })
     },
 
     /** Every wake-up: the registration follows the tabs still recording. */

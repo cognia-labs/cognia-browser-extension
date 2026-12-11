@@ -7,6 +7,8 @@ import { selectionToMarkdown, selectionToText } from "./selection-markdown"
 export interface PageCapture {
   title: string
   url: string
+  /** Stable per-document identifier stamped in the page's isolated world. */
+  documentId?: string
   selection: { text: string; markdown: string } | null
   readableText: string | null
   readableCharacterCount: number
@@ -14,6 +16,20 @@ export interface PageCapture {
   metadata: BrowserPageMetadataV1
   /** document.contentType === "application/pdf" or the Chrome PDF viewer embed. */
   isPdf: boolean
+}
+
+const DOC_ID_KEY = "__cogniaDocumentId"
+
+function documentIdFor(doc: Document): string | undefined {
+  const win = doc.defaultView as (Window & { [DOC_ID_KEY]?: string }) | null
+  if (!win) return undefined
+  if (!win[DOC_ID_KEY]) {
+    win[DOC_ID_KEY] =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`
+  }
+  return win[DOC_ID_KEY]
 }
 
 export interface PageCaptureOptions {
@@ -34,9 +50,11 @@ export function capturePage(doc: Document, options: PageCaptureOptions): PageCap
   const markdown = selection ? selectionToMarkdown(selection, doc.baseURI) : ""
   const text = selection ? selectionToText(selection) : ""
   const article = options.article ? extractArticle(doc) : null
+  const documentId = documentIdFor(doc)
   return {
     title: article?.title || extracted.title,
     url: extracted.url,
+    ...(documentId ? { documentId } : {}),
     selection: text && markdown ? { text, markdown } : null,
     readableText: extracted.readableText,
     readableCharacterCount: extracted.readableCharacterCount,

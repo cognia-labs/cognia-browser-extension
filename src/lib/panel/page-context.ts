@@ -72,6 +72,7 @@ export function toCapturedPage(input: CaptureInput, limits: Limits): CapturedPag
     originalTitle: title,
     url: input.normalizedUrl,
     rawUrl: input.rawUrl,
+    ...(capture.documentId ? { documentId: capture.documentId } : {}),
     selection: selection
       ? {
           ...selection,

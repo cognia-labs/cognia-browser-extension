@@ -1,6 +1,12 @@
 /** @jest-environment <rootDir>/testing/jsdom-environment.cjs */
 import { PROBE_ATTRIBUTE } from "./framework-source"
-import { fontSummary, installElementPicker, type ElementPicker } from "./element-picker"
+import {
+  fontSummary,
+  formatHintSegments,
+  installElementPicker,
+  isMacPlatform,
+  type ElementPicker,
+} from "./element-picker"
 
 type PickerWindow = Window & typeof globalThis
 
@@ -40,6 +46,26 @@ describe("fontSummary", () => {
     expect(
       fontSummary({ fontFamily: "", fontSize: "16px", lineHeight: "normal", fontWeight: "400" })
     ).toBe("")
+  })
+})
+
+describe("cross-platform key formatting", () => {
+  it("detects Apple platforms and maps modifier keycaps for macOS vs Windows/Linux", () => {
+    expect(isMacPlatform({ navigator: { platform: "MacIntel" } as Navigator })).toBe(true)
+    expect(isMacPlatform({ navigator: { platform: "Win32" } as Navigator })).toBe(false)
+    expect(isMacPlatform({ navigator: { platform: "Linux x86_64" } as Navigator })).toBe(false)
+
+    const sample = "Pick · Shift multi · Alt / A alike · Backspace undo · Enter · Esc"
+    const macKbds = formatHintSegments(sample, true)
+      .flat()
+      .filter((t) => t.kind === "kbd")
+      .map((t) => t.value)
+    const winKbds = formatHintSegments(sample, false)
+      .flat()
+      .filter((t) => t.kind === "kbd")
+      .map((t) => t.value)
+    expect(macKbds).toEqual(["⇧", "⌥", "A", "⌫", "↵", "Esc"])
+    expect(winKbds).toEqual(["Shift", "Alt", "A", "Del", "Enter", "Esc"])
   })
 })
 
@@ -187,6 +213,294 @@ describe("installElementPicker", () => {
       press(document.getElementById("save")!, { shiftKey: true })
       key("Escape")
       expect(await cancelled).toBeNull()
+    })
+
+    it("keeps the pointerdown element when a click jitters 2-5px across a tight gap onto a sibling", async () => {
+      document.body.innerHTML = `<div id="bar"><button id="a">A</button><button id="b">B</button></div>`
+      const bar = document.getElementById("bar")!
+      const a = document.getElementById("a")!
+      const b = document.getElementById("b")!
+      const box = (el: Element, x: number, y: number, w: number, h: number) => {
+        el.getBoundingClientRect = () =>
+          ({ left: x, top: y, width: w, height: h, right: x + w, bottom: y + h }) as DOMRect
+      }
+      box(bar, 0, 0, 90, 24)
+      box(a, 0, 0, 40, 24)
+      box(b, 42, 0, 40, 24)
+      const origEfp = document.elementsFromPoint
+      document.elementsFromPoint = (x) => (x < 40 ? [a, bar] : x >= 42 ? [b, bar] : [bar])
+      try {
+        const picker = freshPicker()
+        const chosen = picker.pickMany(OPTIONS)
+        // Pointer down near right edge of A, jitters 4px across 2px gap onto B, releases.
+        a.dispatchEvent(
+          new MouseEvent("pointerdown", {
+            bubbles: true,
+            cancelable: true,
+            clientX: 39,
+            clientY: 12,
+            button: 0,
+          })
+        )
+        b.dispatchEvent(
+          new MouseEvent("pointermove", {
+            bubbles: true,
+            cancelable: true,
+            clientX: 43,
+            clientY: 12,
+            button: 0,
+          })
+        )
+        b.dispatchEvent(
+          new MouseEvent("pointerup", {
+            bubbles: true,
+            cancelable: true,
+            clientX: 43,
+            clientY: 12,
+            button: 0,
+          })
+        )
+        // Browser synthesizes `click` on the common ancestor (`#bar`)!
+        bar.dispatchEvent(
+          new MouseEvent("click", {
+            bubbles: true,
+            cancelable: true,
+            clientX: 43,
+            clientY: 12,
+            button: 0,
+          })
+        )
+        expect((await chosen)?.map((pick) => pick.selector)).toEqual(["#a"])
+      } finally {
+        document.elementsFromPoint = origEfp
+      }
+    })
+
+    it("holds the hovered sibling briefly across a tiny gap so moving A -> gap -> B never flashes the container", async () => {
+      jest.useFakeTimers()
+      document.body.innerHTML = `<div id="bar"><button id="a">A</button><button id="b">B</button></div>`
+      const bar = document.getElementById("bar")!
+      const a = document.getElementById("a")!
+      const b = document.getElementById("b")!
+      const box = (el: Element, x: number, y: number, w: number, h: number) => {
+        el.getBoundingClientRect = () =>
+          ({ left: x, top: y, width: w, height: h, right: x + w, bottom: y + h }) as DOMRect
+      }
+      box(bar, 0, 0, 90, 24)
+      box(a, 0, 0, 40, 24)
+      box(b, 44, 0, 40, 24)
+      const origEfp = document.elementsFromPoint
+      document.elementsFromPoint = (x) => (x < 40 ? [a, bar] : x >= 44 ? [b, bar] : [bar])
+      try {
+        const picker = freshPicker()
+        const chosen = picker.pickMany(OPTIONS)
+        a.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 38, clientY: 12 }))
+        // Enter 4px gap (hits `#bar` within 10px of `#a`): must stay on `#a` before 120ms!
+        bar.dispatchEvent(
+          new MouseEvent("pointermove", { bubbles: true, clientX: 42, clientY: 12 })
+        )
+        jest.advanceTimersByTime(50)
+        key("Enter")
+        jest.runAllTimers()
+        const pickedInGap = await chosen
+        expect(pickedInGap?.map((p) => p.selector)).toEqual(["#a"])
+
+        // Pausing in the gap past 120ms DOES switch to `#bar`.
+        const second = picker.pickMany(OPTIONS)
+        a.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 38, clientY: 12 }))
+        bar.dispatchEvent(
+          new MouseEvent("pointermove", { bubbles: true, clientX: 42, clientY: 12 })
+        )
+        jest.advanceTimersByTime(150)
+        key("Enter")
+        jest.runAllTimers()
+        expect((await second)?.map((p) => p.selector)).toEqual(["#bar"])
+      } finally {
+        document.elementsFromPoint = origEfp
+      }
+    })
+
+    it("supports ArrowLeft/ArrowRight sibling stepping and Tab stack cycling, honored on click too", async () => {
+      document.body.innerHTML = `<div id="bar"><button id="a">A</button><button id="b">B</button><button id="c">C</button></div>`
+      const bar = document.getElementById("bar")!
+      const a = document.getElementById("a")!
+      const origEfp = document.elementsFromPoint
+      document.elementsFromPoint = () => [a, bar]
+      try {
+        const picker = freshPicker()
+        const first = picker.pickMany(OPTIONS)
+        a.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 10, clientY: 10 }))
+        key("ArrowRight")
+        key("ArrowRight")
+        key("ArrowLeft")
+        // Click anywhere after keyboard stepping confirms the refined target (`#b`), not `event.target`.
+        bar.dispatchEvent(
+          new MouseEvent("click", { bubbles: true, cancelable: true, clientX: 10, clientY: 10 })
+        )
+        expect((await first)?.map((p) => p.selector)).toEqual(["#b"])
+
+        // Tab cycles through stacked `elementsFromPoint` (`#a` -> `#bar`).
+        const second = picker.pickMany(OPTIONS)
+        a.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 10, clientY: 10 }))
+        key("Tab")
+        key("Enter")
+        expect((await second)?.map((p) => p.selector)).toEqual(["#bar"])
+
+        // Single-pick (`interact`) also protects against cross-gap common-ancestor clicks.
+        const single = picker.pick({ hint: "Pick", timeoutMs: 10_000 })
+        a.dispatchEvent(
+          new MouseEvent("pointerdown", {
+            bubbles: true,
+            cancelable: true,
+            clientX: 10,
+            clientY: 10,
+            button: 0,
+          })
+        )
+        bar.dispatchEvent(
+          new MouseEvent("pointerup", {
+            bubbles: true,
+            cancelable: true,
+            clientX: 14,
+            clientY: 10,
+            button: 0,
+          })
+        )
+        bar.dispatchEvent(
+          new MouseEvent("click", {
+            bubbles: true,
+            cancelable: true,
+            clientX: 14,
+            clientY: 10,
+            button: 0,
+          })
+        )
+        await expect(single).resolves.toMatchObject({ selector: "#a" })
+      } finally {
+        document.elementsFromPoint = origEfp
+      }
+    })
+
+    it("does not swallow an accidental 8px empty micro-drag and promotes SVG children to svg", async () => {
+      document.body.innerHTML = `<button id="ico-btn"><svg id="ico"><path id="p" /></svg></button>`
+      const path = document.getElementById("p")!
+      const svg = document.getElementById("ico")!
+      svg.getBoundingClientRect = () =>
+        ({ left: 10, top: 10, width: 16, height: 16, right: 26, bottom: 26 }) as DOMRect
+      const origEfp = document.elementsFromPoint
+      document.elementsFromPoint = () => [path, svg]
+      try {
+        const picker = freshPicker()
+        const chosen = picker.pickMany(OPTIONS)
+        path.dispatchEvent(
+          new MouseEvent("pointerdown", {
+            bubbles: true,
+            cancelable: true,
+            clientX: 14,
+            clientY: 14,
+            button: 0,
+          })
+        )
+        // 8px accidental drag enclosing nothing (< 12px empty drag threshold)
+        path.dispatchEvent(
+          new MouseEvent("pointermove", {
+            bubbles: true,
+            cancelable: true,
+            clientX: 22,
+            clientY: 14,
+            button: 0,
+          })
+        )
+        path.dispatchEvent(
+          new MouseEvent("pointerup", {
+            bubbles: true,
+            cancelable: true,
+            clientX: 22,
+            clientY: 14,
+            button: 0,
+          })
+        )
+        path.dispatchEvent(
+          new MouseEvent("click", {
+            bubbles: true,
+            cancelable: true,
+            clientX: 22,
+            clientY: 14,
+            button: 0,
+          })
+        )
+        expect((await chosen)?.map((p) => p.selector)).toEqual(["#ico"])
+      } finally {
+        document.elementsFromPoint = origEfp
+      }
+    })
+
+    it("supports A (all alike) and Space (toggle) cross-platform and never hijacks OS/browser shortcuts", async () => {
+      document.body.innerHTML = `<div id="bar"><button id="a" class="chip">A</button><button id="b" class="chip">B</button></div>`
+      const a = document.getElementById("a")!
+      const b = document.getElementById("b")!
+      for (const chip of [a, b])
+        chip.getBoundingClientRect = () =>
+          ({ left: 0, top: 0, width: 40, height: 20, right: 40, bottom: 20 }) as DOMRect
+      const origEfp = document.elementsFromPoint
+      document.elementsFromPoint = () => [a]
+      try {
+        const picker = freshPicker()
+        const chosen = picker.pickMany(OPTIONS)
+        a.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 10, clientY: 10 }))
+
+        // Browser/OS shortcuts must NOT be prevented or hijack selection.
+        const ctrlTab = new KeyboardEvent("keydown", {
+          key: "Tab",
+          ctrlKey: true,
+          cancelable: true,
+        })
+        const cmdBack = new KeyboardEvent("keydown", {
+          key: "ArrowLeft",
+          metaKey: true,
+          cancelable: true,
+        })
+        const altBack = new KeyboardEvent("keydown", {
+          key: "ArrowLeft",
+          altKey: true,
+          cancelable: true,
+        })
+        const imeEnter = new KeyboardEvent("keydown", {
+          key: "Enter",
+          isComposing: true,
+          cancelable: true,
+        })
+        window.dispatchEvent(ctrlTab)
+        window.dispatchEvent(cmdBack)
+        window.dispatchEvent(altBack)
+        window.dispatchEvent(imeEnter)
+        expect(ctrlTab.defaultPrevented).toBe(false)
+        expect(cmdBack.defaultPrevented).toBe(false)
+        expect(altBack.defaultPrevented).toBe(false)
+        expect(imeEnter.defaultPrevented).toBe(false)
+
+        // Pressing A selects all alike without relying on Alt-click (Linux WM-safe).
+        window.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "a", code: "KeyA", cancelable: true })
+        )
+        // Pressing Space toggles `#a` off, leaving only `#b`.
+        window.dispatchEvent(
+          new KeyboardEvent("keydown", { key: " ", code: "Space", cancelable: true })
+        )
+        key("Enter")
+        expect((await chosen)?.map((p) => p.selector)).toEqual(["#b"])
+
+        // Side-panel forwarded keys (`picker.sendKey`) drive spatial arrows, `[`/`]`
+        // hierarchy, and Enter even when keyboard focus remains in Chrome's side panel.
+        const forwarded = picker.pickMany(OPTIONS)
+        a.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 10, clientY: 10 }))
+        expect(picker.sendKey({ key: "[", code: "BracketLeft" })).toBe(true)
+        expect(picker.sendKey({ key: "]", code: "BracketRight" })).toBe(true)
+        expect(picker.sendKey({ key: "Enter" })).toBe(true)
+        expect((await forwarded)?.map((p) => p.selector)).toEqual(["#a"])
+      } finally {
+        document.elementsFromPoint = origEfp
+      }
     })
   })
 
@@ -492,7 +806,16 @@ describe("installElementPicker", () => {
       expect(save.style.getPropertyValue("width")).toBe("130px")
       key("ArrowRight", { shiftKey: true })
       expect(save.style.getPropertyValue("margin-right")).toBe("10px")
-      key("p")
+      // Cmd/Ctrl+Arrow must not be hijacked as a spacing nudge.
+      const cmdArrow = new KeyboardEvent("keydown", {
+        key: "ArrowRight",
+        metaKey: true,
+        cancelable: true,
+      })
+      window.dispatchEvent(cmdArrow)
+      expect(cmdArrow.defaultPrevented).toBe(false)
+      // macOS Option+P emits `key: "π"` with `code: "KeyP"` and must still toggle to padding.
+      key("π", { code: "KeyP", altKey: true })
       key("ArrowUp")
       key("Enter")
       await expect(adjusting).resolves.toEqual({

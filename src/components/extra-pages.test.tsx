@@ -1,7 +1,7 @@
 /** @jest-environment <rootDir>/testing/jsdom-environment.cjs */
 import { fireEvent, render, screen, waitFor } from "@testing-library/react"
 
-import type { BrowserApi, PermissionRequest } from "@ext/src/lib/browser-api"
+import type { BrowserApi, PermissionRequest, TabRef } from "@ext/src/lib/browser-api"
 import type { CapturedPage } from "@ext/src/lib/panel-state"
 
 import { ExtraPages } from "./extra-pages"
@@ -60,7 +60,10 @@ describe("ExtraPages", () => {
     expect(screen.queryByTestId("extra-pages-tab-3")).toBeNull()
     fireEvent.click(screen.getByTestId("extra-pages-tab-2"))
     await waitFor(() =>
-      expect(props.onAdd).toHaveBeenCalledWith(expect.objectContaining({ id: 2 }))
+      expect(props.onAdd).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 2 }),
+        expect.any(AbortSignal)
+      )
     )
     expect(requests).toEqual([{ permissions: ["tabs"] }, { origins: ["https://b.test/*"] }])
     await waitFor(() => expect(screen.queryByTestId("extra-pages-picker")).toBeNull())
@@ -103,5 +106,74 @@ describe("ExtraPages", () => {
     fireEvent.click(screen.getByTestId("extra-pages-add"))
     fireEvent.click(await screen.findByTestId("extra-pages-tab-2"))
     expect(await screen.findByTestId("extra-pages-error")).toHaveTextContent("pagesReadFailed")
+  })
+
+  it("cancels an in-flight origin permission request so a late grant never adds the tab (U13)", async () => {
+    let resolveOrigin!: (granted: boolean) => void
+    const api = {
+      message: (key: string) => key,
+      requestPermissions: async (request: PermissionRequest) => {
+        if (request.permissions?.includes("tabs")) return true
+        return new Promise<boolean>((resolve) => {
+          resolveOrigin = resolve
+        })
+      },
+      listTabs: async () => [{ id: 2, url: "https://b.test/y", title: "B" }],
+    } as unknown as BrowserApi
+    const props = renderPages(api)
+    fireEvent.click(screen.getByTestId("extra-pages-add"))
+    fireEvent.click(await screen.findByTestId("extra-pages-tab-2"))
+    // Cancel while waiting for origin permission, then reopen picker before grant resolves.
+    fireEvent.click(screen.getByRole("button", { name: "cancel" }))
+    expect(screen.queryByTestId("extra-pages-picker")).toBeNull()
+    fireEvent.click(screen.getByTestId("extra-pages-add"))
+    await screen.findByTestId("extra-pages-picker")
+    resolveOrigin(true)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(props.onAdd).not.toHaveBeenCalled()
+  })
+
+  it("aborts an in-flight page capture when Cancel is clicked (U13)", async () => {
+    const { api } = fakeApi()
+    let capturedSignal: AbortSignal | undefined
+    let finishAdd!: () => void
+    const onAdd = jest.fn(async (_tab: TabRef, signal?: AbortSignal) => {
+      capturedSignal = signal
+      await new Promise<void>((resolve) => {
+        finishAdd = resolve
+      })
+    })
+    renderPages(api, { onAdd })
+    fireEvent.click(screen.getByTestId("extra-pages-add"))
+    fireEvent.click(await screen.findByTestId("extra-pages-tab-2"))
+    await waitFor(() => expect(onAdd).toHaveBeenCalledTimes(1))
+    expect(capturedSignal?.aborted).toBe(false)
+    fireEvent.click(screen.getByRole("button", { name: "cancel" }))
+    expect(capturedSignal?.aborted).toBe(true)
+    finishAdd()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(screen.queryByTestId("extra-pages-error")).toBeNull()
+  })
+
+  it("offers Cancel while waiting for the tabs permission and ignores a late grant (U13)", async () => {
+    let resolveTabs!: (granted: boolean) => void
+    const api = {
+      message: (key: string) => key,
+      requestPermissions: async () =>
+        new Promise<boolean>((resolve) => {
+          resolveTabs = resolve
+        }),
+      listTabs: jest.fn(async () => [{ id: 2, url: "https://b.test/y", title: "B" }]),
+    } as unknown as BrowserApi
+    renderPages(api)
+    fireEvent.click(screen.getByTestId("extra-pages-add"))
+    const cancelBtn = await screen.findByTestId("extra-pages-cancel-opening")
+    expect(screen.getByTestId("extra-pages-add")).toBeDisabled()
+    fireEvent.click(cancelBtn)
+    resolveTabs(true)
+    await new Promise((resolve) => setTimeout(resolve, 15))
+    expect(api.listTabs).not.toHaveBeenCalled()
+    expect(screen.queryByTestId("extra-pages-picker")).toBeNull()
+    expect(screen.getByTestId("extra-pages-add")).toBeEnabled()
   })
 })

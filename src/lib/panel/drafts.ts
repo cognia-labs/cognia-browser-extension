@@ -22,10 +22,13 @@ import {
 import { MAX_MEASUREMENTS, parseMeasurement, type Measurement } from "../inspect/measure"
 import { parseTextChanges, type TextChange } from "../inspect/text-edits"
 import { sanitizeEdits } from "../inspect/style-edits"
+import { withEditedText } from "./page-context"
 import type { CapturedPage, CaptureScope } from "../panel-state"
 
 export interface PanelDraft {
   v: 1
+  /** Monotonic revision shared with lightweight {@link DraftEdits} for merge ordering (U04). */
+  rev?: number
   captured: CapturedPage | null
   /** Other tabs added to the submission (ADR-0228 §2). */
   extraPages: CapturedPage[]
@@ -48,6 +51,35 @@ export interface PanelDraft {
   /** Accessibility, design-token and stack checks run on the captured page. */
   insights: PageInsights
   savedAt: number
+}
+
+/**
+ * Lightweight edit state persisted immediately to `chrome.storage.session` on
+ * every keystroke/option change, then merged by revision with the heavier
+ * captured materials in {@link PanelDraft} on reopen (U04).
+ */
+export interface DraftEdits {
+  v: 1
+  rev: number
+  /** Page identity key binding `captureTitle`/`captureText` to the exact captured document. */
+  captureKey?: string
+  instruction: string
+  scope: CaptureScope
+  workspaceId: string | null
+  targetId: string | null
+  targetParams: Record<string, string>
+  includeFullUrl: boolean
+  /** Edited captured-page title/text when the user modified the preview directly. */
+  captureTitle?: string
+  captureText?: { mode: "selection" | "readable-page" | "article"; text: string }
+  savedAt: number
+}
+
+/** Stable identity key for a captured page so lightweight preview edits never graft across pages (U04). */
+export function captureKeyOf(
+  page: Pick<CapturedPage, "tabId" | "rawUrl" | "documentId" | "capturedAt">
+): string {
+  return `${page.tabId}:${page.rawUrl}:${page.documentId ?? page.capturedAt}`
 }
 
 /** A draft older than this is a different afternoon's work; it is not restored. */
@@ -177,6 +209,9 @@ export function parseDraft(value: unknown, now: number): PanelDraft | null {
     : {}
   return {
     v: 1,
+    ...(typeof value.rev === "number" && Number.isFinite(value.rev) && value.rev >= 0
+      ? { rev: Math.floor(value.rev) }
+      : {}),
     captured,
     extraPages: Array.isArray(value.extraPages) ? value.extraPages.filter(isCapturedPage) : [],
     scope,
@@ -243,4 +278,104 @@ export function isEmptyDraft(
   draft: Pick<PanelDraft, "captured" | "extraPages" | "instruction">
 ): boolean {
   return draft.captured === null && draft.extraPages.length === 0 && draft.instruction.trim() === ""
+}
+
+export function parseDraftEdits(value: unknown, now: number): DraftEdits | null {
+  if (!isRecord(value) || value.v !== 1 || typeof value.savedAt !== "number") return null
+  if (now - value.savedAt > DRAFT_TTL_MS || value.savedAt > now + 60_000) return null
+  if (typeof value.rev !== "number" || !Number.isFinite(value.rev) || value.rev < 0) return null
+  const scope: CaptureScope =
+    value.scope === "page" || value.scope === "article" ? value.scope : "auto"
+  const targetParams = isRecord(value.targetParams)
+    ? Object.fromEntries(
+        Object.entries(value.targetParams).filter(
+          (entry): entry is [string, string] => typeof entry[1] === "string"
+        )
+      )
+    : {}
+  const rawText = isRecord(value.captureText) ? value.captureText : null
+  const captureText: DraftEdits["captureText"] =
+    rawText &&
+    (rawText.mode === "selection" ||
+      rawText.mode === "readable-page" ||
+      rawText.mode === "article") &&
+    typeof rawText.text === "string"
+      ? { mode: rawText.mode, text: rawText.text }
+      : undefined
+  return {
+    v: 1,
+    rev: Math.floor(value.rev),
+    ...(typeof value.captureKey === "string" && value.captureKey
+      ? { captureKey: value.captureKey }
+      : {}),
+    instruction: typeof value.instruction === "string" ? value.instruction : "",
+    scope,
+    workspaceId: typeof value.workspaceId === "string" ? value.workspaceId : null,
+    targetId: typeof value.targetId === "string" ? value.targetId : null,
+    targetParams,
+    includeFullUrl: value.includeFullUrl === true,
+    ...(typeof value.captureTitle === "string" ? { captureTitle: value.captureTitle } : {}),
+    ...(captureText ? { captureText } : {}),
+    savedAt: value.savedAt,
+  }
+}
+
+/**
+ * Merge a bulk {@link PanelDraft} with a newer lightweight {@link DraftEdits}
+ * revision so closing the panel within the bulk debounce window never loses the
+ * latest edits while keeping all captured materials intact (U04).
+ */
+export function mergeDraftWithEdits(
+  draft: PanelDraft | null,
+  edits: DraftEdits | null
+): PanelDraft | null {
+  if (!draft && !edits) return null
+  if (!edits) return draft
+  if (!draft) {
+    if (edits.instruction.trim() === "") return null
+    return {
+      v: 1,
+      rev: edits.rev,
+      captured: null,
+      extraPages: [],
+      scope: edits.scope,
+      instruction: edits.instruction,
+      workspaceId: edits.workspaceId,
+      targetId: edits.targetId,
+      targetParams: edits.targetParams,
+      includeFullUrl: edits.includeFullUrl,
+      droppedAttachments: 0,
+      picks: [],
+      measurements: [],
+      textChanges: null,
+      devReport: null,
+      insights: NO_INSIGHTS,
+      savedAt: edits.savedAt,
+    }
+  }
+  const draftRev = draft.rev ?? 0
+  if (edits.rev < draftRev) return draft
+  let captured = draft.captured
+  const sameCapture =
+    captured !== null && (!edits.captureKey || edits.captureKey === captureKeyOf(captured))
+  if (captured && sameCapture) {
+    if (edits.captureTitle !== undefined && edits.captureTitle !== captured.title) {
+      captured = { ...captured, title: edits.captureTitle }
+    }
+    if (edits.captureText) {
+      captured = withEditedText(captured, edits.captureText.mode, edits.captureText.text)
+    }
+  }
+  return {
+    ...draft,
+    rev: edits.rev,
+    captured,
+    instruction: edits.instruction,
+    scope: edits.scope,
+    workspaceId: edits.workspaceId,
+    targetId: edits.targetId,
+    targetParams: edits.targetParams,
+    includeFullUrl: edits.includeFullUrl,
+    savedAt: Math.max(draft.savedAt, edits.savedAt),
+  }
 }

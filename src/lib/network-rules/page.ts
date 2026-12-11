@@ -94,16 +94,21 @@ export function mainRuleGate(holdMs = HOLD_MS): void {
   }
 
   // Only the first answer counts: anything later on this event is the page's own.
+  // If the worker explicitly repainted this slot (e.g. after releasing a
+  // borrowed tab — F02), ignore any delayed document_start loader reply so it
+  // cannot reinstate stale leaving-session rules.
   document.addEventListener(
     RULES_EVENT,
     (event) => {
-      const detail = (event as CustomEvent<unknown>).detail
-      try {
-        const rules = typeof detail === "string" ? (JSON.parse(detail) as unknown) : null
-        if (Array.isArray(rules) && rules.length > 0)
-          mainRequestMocks(rules as RequestMock[], false, RULES_SLOT)
-      } catch {
-        // A malformed answer: the requests go on without rules.
+      if (holder.__cogniaRuleSlotExplicit !== true) {
+        const detail = (event as CustomEvent<unknown>).detail
+        try {
+          const rules = typeof detail === "string" ? (JSON.parse(detail) as unknown) : null
+          if (Array.isArray(rules) && rules.length > 0)
+            mainRequestMocks(rules as RequestMock[], false, RULES_SLOT)
+        } catch {
+          // A malformed answer: the requests go on without rules.
+        }
       }
       clearTimeout(timer)
       release()
