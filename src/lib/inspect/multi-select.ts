@@ -45,8 +45,45 @@ const MEANINGFUL = [
   "figcaption",
 ].join(",")
 
-/** How far past the box an element may reach and still count as inside it. */
-const SLACK = 2
+/** Interactive or atomic controls whose inner spans/icons belong to the control. */
+const ATOMIC_CONTROL = [
+  "a[href]",
+  "button",
+  "input:not([type=hidden])",
+  "select",
+  "textarea",
+  "summary",
+  "[role=button]",
+  "[role=link]",
+  "[role=tab]",
+  "[role=checkbox]",
+  "[role=switch]",
+  "[role=menuitem]",
+  "img",
+  "svg",
+  "video",
+  "canvas",
+  "picture",
+  "iframe",
+].join(",")
+
+/** Subpixel rounding tolerance for marquee edges (kept tight so small gaps do not bleed). */
+const SLACK = 1
+
+/** Whether `element` is an interactive or atomic leaf control (button, link, input, svg, img...). */
+export function isAtomicControl(element: Element): boolean {
+  return element.matches(ATOMIC_CONTROL)
+}
+
+/** Whether `element` is an internal drawing primitive inside an `<svg>`. */
+export function isSvgChild(element: Element): boolean {
+  return element instanceof SVGElement && element.tagName.toLowerCase() !== "svg"
+}
+
+/** Promote an SVG internal (`<path>`, `<g>`, etc.) to its enclosing `<svg>`. */
+export function promoteSvg(element: Element): Element {
+  return isSvgChild(element) ? (element.closest("svg") ?? element) : element
+}
 
 /** A control, a heading, a paragraph, an image, or anything with words of its own. */
 export function isMeaningful(element: Element): boolean {
@@ -61,10 +98,23 @@ function visibleBox(element: Element): DOMRect | null {
   return rect.width >= 2 && rect.height >= 2 ? rect : null
 }
 
+function fitsInBox(rect: DOMRect, box: ElementBox, slack: number): boolean {
+  return (
+    rect.left >= box.x - slack &&
+    rect.top >= box.y - slack &&
+    rect.right <= box.x + box.width + slack &&
+    rect.bottom <= box.y + box.height + slack
+  )
+}
+
 /**
  * Everything worth picking that lies wholly inside `box` (viewport CSS
  * pixels), outermost first in document order; `accept` leaves out what may
  * not be picked, such as the extension's own chrome.
+ *
+ * Tight containers (`padding <= SLACK`, e.g., `<li>`, `<td>`, `<label>`, or a
+ * wrapper with text separators like `A / B`) do not swallow their tightly
+ * spaced child controls via slack or wrapper-level containment.
  */
 export function elementsInBox(
   doc: Document,
@@ -73,25 +123,41 @@ export function elementsInBox(
   limit = Infinity
 ): Element[] {
   if (!doc.body || box.width < 1 || box.height < 1) return []
-  const right = box.x + box.width
-  const bottom = box.y + box.height
-  const inside: Element[] = []
+  const candidates: { element: Element; rect: DOMRect; strict: boolean; atomic: boolean }[] = []
   for (const element of doc.body.querySelectorAll("*")) {
-    if (inside.length >= limit) break
-    // Inside something already taken: that is what was meant.
-    if (inside.some((outer) => outer.contains(element))) continue
     // Parts of a drawing are the drawing.
-    if (element instanceof SVGElement && element.tagName.toLowerCase() !== "svg") continue
+    if (isSvgChild(element)) continue
     if (!accept(element) || !isMeaningful(element)) continue
     const rect = visibleBox(element)
     if (!rect) continue
-    if (
-      rect.left >= box.x - SLACK &&
-      rect.top >= box.y - SLACK &&
-      rect.right <= right + SLACK &&
-      rect.bottom <= bottom + SLACK
-    )
-      inside.push(element)
+    const strict = fitsInBox(rect, box, 0)
+    if (!strict && !fitsInBox(rect, box, SLACK)) continue
+    candidates.push({ element, rect, strict, atomic: element.matches(ATOMIC_CONTROL) })
+  }
+
+  const inside: Element[] = []
+  for (let i = 0; i < candidates.length; i++) {
+    if (inside.length >= limit) break
+    const current = candidates[i]!
+    // Inside something already taken: that is what was meant.
+    if (inside.some((outer) => outer.contains(current.element))) continue
+    // A non-atomic wrapper (e.g. `<li>`, `<td>`, `<label>`, or text-separator
+    // `<div>`) must not swallow inner meaningful children when it only matched
+    // via edge SLACK, or when it wraps multiple distinct controls / an input.
+    if (!current.atomic) {
+      let strictChildren = 0
+      let controlChildren = 0
+      for (let j = i + 1; j < candidates.length; j++) {
+        const child = candidates[j]!
+        if (!current.element.contains(child.element)) continue
+        if (child.strict) strictChildren++
+        if (child.atomic) controlChildren++
+      }
+      if (!current.strict && strictChildren > 0) continue
+      if (controlChildren >= 2) continue
+      if (current.element.tagName.toLowerCase() === "label" && controlChildren >= 1) continue
+    }
+    inside.push(current.element)
   }
   return inside
 }
@@ -111,12 +177,14 @@ export function alikeElements(
   accept: (element: Element) => boolean,
   limit = Infinity
 ): Element[] {
-  const classes = classSet(element)
-  const parentTag = element.parentElement?.tagName
+  const base = promoteSvg(element)
+  const classes = classSet(base)
+  const parentTag = base.parentElement?.tagName
   const alike: Element[] = []
-  for (const candidate of doc.querySelectorAll(element.tagName)) {
+  for (const candidate of doc.querySelectorAll(base.tagName)) {
     if (alike.length >= limit) break
-    if (candidate !== element) {
+    if (candidate !== base) {
+      if (isSvgChild(candidate)) continue
       if (classSet(candidate) !== classes) continue
       if (!classes && candidate.parentElement?.tagName !== parentTag) continue
       if (!accept(candidate) || !visibleBox(candidate)) continue

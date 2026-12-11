@@ -26,17 +26,29 @@ export type ResizeZone = "x" | "y" | "xy"
 export const EDGE_SLOP = 6
 export const BIG_STEP = 10
 
-/** Which edge of `rect` a press at (x, y) grabs: right, bottom, or the corner. */
+/**
+ * Which edge of `rect` a press at (x, y) grabs: right, bottom, or the corner.
+ *
+ * The hit strip scales down on compact elements so small controls keep a
+ * grabbable center and separate `x`/`y` edges, and caps outward reach so
+ * clicks on closely-spaced neighbors (4–6px away) do not hijack resizing.
+ */
 export function resizeZone(
   rect: { left: number; top: number; right: number; bottom: number },
   x: number,
   y: number,
   slop = EDGE_SLOP
 ): ResizeZone | null {
-  const inX = x >= rect.left - slop && x <= rect.right + slop
-  const inY = y >= rect.top - slop && y <= rect.bottom + slop
-  const right = inY && Math.abs(x - rect.right) <= slop
-  const bottom = inX && Math.abs(y - rect.bottom) <= slop
+  const width = Math.max(0, rect.right - rect.left)
+  const height = Math.max(0, rect.bottom - rect.top)
+  const inXSlop = Math.min(slop, Math.max(1, width / 4))
+  const inYSlop = Math.min(slop, Math.max(1, height / 4))
+  const outXSlop = Math.min(slop, 4, Math.max(2, width / 3))
+  const outYSlop = Math.min(slop, 4, Math.max(2, height / 3))
+  const inX = x >= rect.left - outXSlop && x <= rect.right + outXSlop
+  const inY = y >= rect.top - outYSlop && y <= rect.bottom + outYSlop
+  const right = inY && x >= rect.right - inXSlop && x <= rect.right + outXSlop
+  const bottom = inX && y >= rect.bottom - inYSlop && y <= rect.bottom + outYSlop
   if (right && bottom) return "xy"
   if (right) return "x"
   if (bottom) return "y"

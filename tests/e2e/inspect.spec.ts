@@ -1249,4 +1249,63 @@ test.describe("the floating toolbar", () => {
     expect(await pageB.evaluate(() => document.designMode)).toBe("off")
     expect(await pageA.evaluate(() => document.designMode)).toBe("off")
   })
+
+  test("tight-gap micro-drift click and keyboard sibling stepping pick exact controls in real Chromium", async ({
+    panel,
+    mockHost,
+    serviceWorker,
+    context,
+  }) => {
+    const content = await capturedFixture({
+      panel,
+      mockHost,
+      serviceWorker,
+      context,
+      html: `<!doctype html><html><body>
+        <div id="tight-bar" style="display:flex;gap:2px;padding:2px">
+          <button id="btn-a" style="padding:4px 10px">Alpha</button>
+          <button id="btn-b" style="padding:4px 10px">Beta</button>
+        </div>
+        <section id="lower-card" style="margin-top:24px;padding:8px">
+          <button id="btn-below" style="padding:4px 10px">Lower</button>
+        </section>
+      </body></html>`,
+    })
+    await openView(panel, "inspect")
+    await panel.getByTestId("pick-element").click()
+    await expect(content.locator("#__cognia-element-picker[data-cognia-pointing]")).toHaveCount(1)
+    await content.bringToFront()
+    const boxA = (await content.locator("#btn-a").boundingBox())!
+    const boxB = (await content.locator("#btn-b").boundingBox())!
+    // Press 1px inside A's right edge, jitter 4px across the 2px gap onto B, release.
+    // Blink synthesizes `click` on `#tight-bar`; the picker must still choose `#btn-a`.
+    await content.mouse.move(boxA.x + boxA.width - 1, boxA.y + boxA.height / 2)
+    await content.mouse.down()
+    await content.mouse.move(boxB.x + 2, boxB.y + boxB.height / 2)
+    await content.mouse.up()
+    await expect(panel.getByTestId("pick-0")).toContainText("button#btn-a")
+
+    // Hover A, step spatially to sibling B via ArrowRight, then confirm with click.
+    await panel.getByTestId("pick-element").click()
+    await expect(content.locator("#__cognia-element-picker[data-cognia-pointing]")).toHaveCount(1)
+    await content.bringToFront()
+    await content.mouse.move(boxA.x + 8, boxA.y + boxA.height / 2)
+    await content.keyboard.press("ArrowRight")
+    await content.mouse.click(boxA.x + 8, boxA.y + boxA.height / 2)
+    await expect(panel.getByTestId("pick-1")).toContainText("button#btn-b")
+
+    // With keyboard focus remaining in the panel (as in Chrome's native side panel),
+    // pressing ArrowDown jumps across regions to `#btn-below`, `[` expands to its
+    // enclosing `#lower-card`, and Enter confirms without moving side-panel focus.
+    await panel.getByTestId("pick-element").click()
+    await expect(content.locator("#__cognia-element-picker[data-cognia-pointing]")).toHaveCount(1)
+    await content.mouse.move(boxA.x + 8, boxA.y + boxA.height / 2)
+    await panel.bringToFront()
+    const beforeFocus = await panel.evaluate(() => document.activeElement?.tagName ?? "")
+    await panel.keyboard.press("ArrowDown")
+    await panel.keyboard.press("[")
+    expect(await panel.evaluate(() => document.activeElement?.tagName ?? "")).toBe(beforeFocus)
+    await panel.keyboard.press("Enter")
+    await expect(panel.getByTestId("pick-2")).toContainText("section#lower-card")
+  })
 })

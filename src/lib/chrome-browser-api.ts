@@ -24,7 +24,7 @@ import { compareWithMock, type PixelCanvas } from "./inspect/design-diff"
 import { mainDevRecording, mainDevSnapshot } from "./inspect/dev-report"
 import { PICK_TIMEOUT_MS } from "./inspect/element-context"
 import { mainFrameworkSource } from "./inspect/framework-source"
-import type { PickResult } from "./inspect/element-picker"
+import type { PickerKeyInput, PickResult } from "./inspect/element-picker"
 import { mainPagePerformance } from "./inspect/page-performance"
 import { mainRequestMocks } from "./inspect/request-mocks"
 import type { RuleCommandResult } from "./network-rules/store"
@@ -645,6 +645,15 @@ export function createChromeBrowserApi(): BrowserApi {
       const [injected] = await chrome.scripting.executeScript({
         target: { tabId },
         func: () => globalThis.__cogniaPicker?.cancel() ?? false,
+      })
+      return injected?.result === true
+    },
+
+    async sendPickerKey(tabId, input) {
+      const [injected] = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: (key: PickerKeyInput) => globalThis.__cogniaPicker?.sendKey(key) ?? false,
+        args: [input],
       })
       return injected?.result === true
     },

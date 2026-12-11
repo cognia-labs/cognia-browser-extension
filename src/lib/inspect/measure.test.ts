@@ -50,6 +50,18 @@ describe("measureBoxes", () => {
   it("tells overlapping and identical boxes apart", () => {
     expect(measureBoxes(box(0, 0, 100, 100), box(50, 50, 100, 100)).relation).toBe("overlap")
     expect(measureBoxes(box(0, 0, 10, 10), box(0, 0, 10, 10)).relation).toBe("same")
+    // 0px touching siblings with subpixel layout rounding stay "apart" with 0px gap, not "overlap".
+    expect(measureBoxes(box(0, 0, 100.2, 30), box(100, 0, 50, 30))).toMatchObject({
+      relation: "apart",
+      horizontal: { gap: 0, side: "right" },
+    })
+    // Subpixel line-box overhang inside a parent clamps inset to 0 instead of emitting negative px.
+    expect(measureBoxes(box(0, 0, 100, 20), box(4, -0.3, 92, 20.4))).toMatchObject({
+      relation: "inside",
+      insets: { top: 0, right: 4, bottom: 0, left: 4 },
+    })
+    // Exact 0.5px delta classifies consistently as "same" regardless of argument order.
+    expect(measureBoxes(box(0, 0, 10, 10), box(0, 0, 10.5, 10)).relation).toBe("same")
   })
 
   it("keeps signed edge offsets, for alignment", () => {
@@ -78,6 +90,14 @@ describe("measureGuides", () => {
     const inner = box(0, 10, 50, 50)
     const guides = measureGuides(outer, inner, measureBoxes(outer, inner))
     expect(guides.map((guide) => guide.label)).toEqual(["10px", "50px", "40px"])
+  })
+
+  it("still emits a 0px guide for touching apart boxes", () => {
+    const a = box(0, 0, 50, 24)
+    const b = box(50, 0, 50, 24)
+    expect(measureGuides(a, b, measureBoxes(a, b))).toEqual([
+      { x1: 50, y1: 12, x2: 50, y2: 12, label: "0px" },
+    ])
   })
 })
 

@@ -18,6 +18,19 @@ describe("adjusting a pick", () => {
     expect(resizeZone(rect, 128, 48)).toBe("xy")
     expect(resizeZone(rect, 60, 30)).toBeNull()
     expect(resizeZone(rect, 300, 30)).toBeNull()
+    // Does not hijack clicks on a closely-spaced neighbor 5px past the right edge.
+    expect(resizeZone(rect, 135, 30)).toBeNull()
+  })
+
+  it("scales hit strips on compact elements so the interior and edges stay distinct", () => {
+    const small = { left: 10, top: 10, right: 22, bottom: 22 } // 12×12
+    expect(resizeZone(small, 14, 14)).toBeNull()
+    expect(resizeZone(small, 21, 14)).toBe("x")
+    expect(resizeZone(small, 14, 21)).toBe("y")
+    expect(resizeZone(small, 21, 21)).toBe("xy")
+    // Thin 40×8 bar still has a distinct width-only right edge at mid-height.
+    const thin = { left: 10, top: 10, right: 50, bottom: 18 }
+    expect(resizeZone(thin, 48, 13)).toBe("x")
   })
 
   it("resizes from where the drag started, never below a pixel", () => {

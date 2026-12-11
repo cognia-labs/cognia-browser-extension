@@ -3359,6 +3359,73 @@ export function SidePanel({ api, makeClient = createHostClient, now = systemNow 
     })()
   }, [api, pickingTab, sleep])
 
+  // Chrome keeps keyboard focus inside the native side panel after clicking
+  // Pick / Measure / Adjust until the user clicks the page. Intercept picker
+  // keys here in capture phase and forward them into the target tab so `Tab`
+  // and arrows refine the highlight immediately instead of walking Chrome's
+  // side-panel / browser focus ring.
+  useEffect(() => {
+    if (pickingTab === null) return
+    const tabId = pickingTab
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.metaKey || event.ctrlKey) return
+      const target = event.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return
+      }
+      const isArrow =
+        event.key === "ArrowUp" ||
+        event.key === "ArrowDown" ||
+        event.key === "ArrowLeft" ||
+        event.key === "ArrowRight"
+      const isPickKey =
+        event.key === "Escape" ||
+        (!event.altKey &&
+          (event.key === "Tab" ||
+            event.key === "Enter" ||
+            isArrow ||
+            event.code === "BracketLeft" ||
+            event.code === "BracketRight" ||
+            event.key === "[" ||
+            event.key === "]" ||
+            (pointing === "pick" &&
+              (event.key === "Backspace" ||
+                event.key === "Delete" ||
+                event.code === "Space" ||
+                event.key === " " ||
+                event.code === "KeyA" ||
+                event.key === "a" ||
+                event.key === "A")))) ||
+        (pointing === "adjust" &&
+          (isArrow || event.code === "KeyP" || event.key === "p" || event.key === "P"))
+      if (!isPickKey) return
+      event.preventDefault()
+      event.stopPropagation()
+      if (api.sendPickerKey) {
+        void api
+          .sendPickerKey(tabId, {
+            key: event.key,
+            code: event.code,
+            shiftKey: event.shiftKey,
+            altKey: event.altKey,
+            ctrlKey: event.ctrlKey,
+            metaKey: event.metaKey,
+          })
+          .catch(() => undefined)
+      } else if (event.key === "Escape") {
+        cancelPick()
+      }
+    }
+    window.addEventListener("keydown", onKeyDown, true)
+    return () => window.removeEventListener("keydown", onKeyDown, true)
+  }, [api, cancelPick, pickingTab, pointing])
+
   const markDetached = useCallback((elementId: string, detached: boolean) => {
     setDetachedPicks((current) =>
       detached

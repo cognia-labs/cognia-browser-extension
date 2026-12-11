@@ -954,7 +954,7 @@
     "message": "Click an element to select"
   },
   "inspectPickHint": {
-    "message": "Cognia: click an element · Shift-click or drag a box to choose several · Alt-click for all alike · Esc cancel"
+    "message": "Pick · Shift / drag multi · Alt / A alike · ↑↓←→ move · Tab / [ ] layer · Esc"
   },
   "inspectFull": {
     "message": "That is as many elements as one request takes. Remove one to pick another."
@@ -1367,10 +1367,10 @@
     "message": "Pick two elements"
   },
   "measureHint": {
-    "message": "Cognia: click the first element to measure from · Esc cancel"
+    "message": "Measure · Click start · ↑↓←→ move · Tab / [ ] layer · Esc"
   },
   "measureAnchorHint": {
-    "message": "Cognia: click the element to measure to · Shift-click for more · Esc cancel"
+    "message": "Measure · Click target · Shift keep measuring · Esc"
   },
   "measureFailed": {
     "message": "The page could not be measured. Click the extension's icon on the page and try again."
@@ -1736,7 +1736,7 @@
     "message": "Edit text"
   },
   "textEditHint": {
-    "message": "Cognia: click words to edit · click T again or Done to finish"
+    "message": "Edit text · Click any copy · T or Done"
   },
   "textEditing": {
     "message": "Click text to edit"
@@ -1876,7 +1876,7 @@
     "message": "Adjusting…"
   },
   "adjustHint": {
-    "message": "Drag the right or bottom edge to resize. Arrows add margin, Alt+arrow takes it away, Shift for 10px, P switches to padding. Enter keeps it, Esc undoes it."
+    "message": "Drag edges · ↑↓←→ add · Alt ↑↓←→ shrink · Shift 10px · P padding · Enter · Esc"
   },
   "adjustMargin": {
     "message": "Margin"
@@ -2158,7 +2158,7 @@
     "message": "Show less"
   },
   "inspectPickSelected": {
-    "message": "Cognia: $COUNT$ chosen · Shift-click to add or remove · Enter or Done to add them · Esc cancel",
+    "message": "$COUNT$ selected · Shift toggle · Backspace undo · Enter · Esc",
     "placeholders": {
       "count": {
         "content": "$1"

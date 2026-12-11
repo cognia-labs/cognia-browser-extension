@@ -23,6 +23,7 @@ import type { DevSnapshot } from "./inspect/dev-report"
 import type { A11yAudit } from "./inspect/a11y-audit"
 import type { DesignTokens } from "./inspect/design-tokens"
 import type { ElementBox, ElementDescription, ElementEdits } from "./inspect/element-context"
+import type { PickerKeyInput } from "./inspect/element-picker"
 import type { MeasureResult } from "./inspect/measure"
 import type { Shape } from "./panel/annotations"
 import type { PagePerformance } from "./inspect/page-performance"
@@ -276,6 +277,11 @@ export interface BrowserApi {
    * running on the page yet.
    */
   cancelPick(tabId: number): Promise<boolean>
+  /**
+   * Forward a keyboard action from the side panel into an active pick,
+   * measurement or adjustment pass on `tabId`.
+   */
+  sendPickerKey?(tabId: number, input: PickerKeyInput): Promise<boolean>
   /** Preview edits on a picked element; false when it is no longer on the page. */
   previewElementEdits(tabId: number, elementId: string, edits: ElementEdits): Promise<boolean>
   /** Put a picked element back as the page had it. */

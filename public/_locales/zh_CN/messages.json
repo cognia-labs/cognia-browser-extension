@@ -954,7 +954,7 @@
     "message": "点击要选取的元素"
   },
   "inspectPickHint": {
-    "message": "Cognia：点击元素 · Shift 点击或拖框可多选 · Alt 点击选中所有相似元素 · Esc 取消"
+    "message": "选取元素 · Shift/拖框多选 · Alt/A 同类 · ↑↓←→ 移动 · Tab/[ ] 切层 · Esc"
   },
   "inspectFull": {
     "message": "一次请求最多包含这么多元素。移除一个后才能继续选取。"
@@ -1367,10 +1367,10 @@
     "message": "依次选取两个元素"
   },
   "measureHint": {
-    "message": "Cognia：点击作为起点的元素 · Esc 取消"
+    "message": "测量间距 · 点击起点 · ↑↓←→ 移动 · Tab/[ ] 切层 · Esc"
   },
   "measureAnchorHint": {
-    "message": "Cognia：点击要测量到的元素 · Shift 点击继续 · Esc 取消"
+    "message": "测量间距 · 点击目标 · Shift 连续测量 · Esc"
   },
   "measureFailed": {
     "message": "无法测量此页面。请在该页面点击扩展图标后重试。"
@@ -1736,7 +1736,7 @@
     "message": "编辑文字"
   },
   "textEditHint": {
-    "message": "Cognia：点击文字即可编辑 · 再点 T 或“完成”退出"
+    "message": "编辑文字 · 点击页面文字修改 · T 或完成"
   },
   "textEditing": {
     "message": "点击文字即可编辑"
@@ -1876,7 +1876,7 @@
     "message": "调整中…"
   },
   "adjustHint": {
-    "message": "拖动右边缘或下边缘调整尺寸。方向键增加外边距，Alt+方向键减少，按住 Shift 每次 10px，按 P 切换为内边距。Enter 保留，Esc 撤销。"
+    "message": "拖边缘缩放 · ↑↓←→ 增边距 · Alt ↑↓←→ 减边距 · Shift 10px · P 切内边距 · Enter · Esc"
   },
   "adjustMargin": {
     "message": "外边距"
@@ -2158,7 +2158,7 @@
     "message": "收起"
   },
   "inspectPickSelected": {
-    "message": "Cognia：已选 $COUNT$ 个 · Shift 点击增减 · 回车或“完成”添加 · Esc 取消",
+    "message": "已选 $COUNT$ 个 · Shift 增减 · Backspace 撤销 · Enter · Esc",
     "placeholders": {
       "count": {
         "content": "$1"

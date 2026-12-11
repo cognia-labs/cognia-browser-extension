@@ -107,6 +107,16 @@ describe("describeElement", () => {
     expect(input.textEditable).toBe(false)
   })
 
+  it("falls back to an enclosing label when a wrapped input also has an id, and preserves subpixel boxes", () => {
+    mount(`<label>Account <input id="wrapped-id" type="text" /></label>`)
+    const input = $("#wrapped-id")
+    input.getBoundingClientRect = () =>
+      ({ left: 10.6, top: 20.25, width: 80.4, height: 24.5, right: 91, bottom: 44.75 }) as DOMRect
+    const described = describeElement(input, "e3")
+    expect(described.name).toBe("Account")
+    expect(described.box).toEqual({ x: 10.6, y: 20.25, width: 80.4, height: 24.5 })
+  })
+
   it("leaves defaults out of the computed styles but keeps what designers read", () => {
     mount(`<p id="p" style="color: rgb(1, 2, 3); font-size: 18px">x</p>`)
     const styles = computedStyles($("#p"))

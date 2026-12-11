@@ -65,6 +65,45 @@ describe("elementsInBox", () => {
   it("takes nothing for a box with no size", () => {
     expect(elementsInBox(document, { x: 5, y: 5, width: 0, height: 10 }, everything)).toEqual([])
   })
+
+  it("does not swallow tightly packed children into a tight wrapper or text-separated container", () => {
+    document.body.innerHTML = `
+      <ul>
+        <li id="row">
+          <button id="a">A</button>
+          <button id="b">B</button>
+        </li>
+      </ul>
+      <div id="crumbs"><a id="home" href="/">Home</a> / <a id="docs" href="/docs">Docs</a></div>
+      <label id="lbl">Email <input id="inp" /></label>`
+    layOut({
+      "*": [0, 0, 0, 0],
+      "#row": [8, 8, 108, 28],
+      "#a": [10, 10, 50, 24],
+      "#b": [62, 10, 50, 24],
+      "#crumbs": [10, 50, 120, 20],
+      "#home": [10, 50, 50, 20],
+      "#docs": [70, 50, 60, 20],
+      "#lbl": [10, 90, 140, 26],
+      "#inp": [50, 91, 99, 24],
+    })
+    // Dragging tightly around A and B selects both buttons instead of letting `li` swallow them.
+    expect(
+      elementsInBox(document, { x: 10, y: 10, width: 102, height: 24 }, everything).map((e) => e.id)
+    ).toEqual(["a", "b"])
+    // Dragging tightly around B across the 2px gap does not pull in A.
+    expect(
+      elementsInBox(document, { x: 62, y: 10, width: 50, height: 24 }, everything).map((e) => e.id)
+    ).toEqual(["b"])
+    // Text-separated inline controls (`Home / Docs`) pick the controls, not the wrapper.
+    expect(
+      elementsInBox(document, { x: 10, y: 50, width: 120, height: 20 }, everything).map((e) => e.id)
+    ).toEqual(["home", "docs"])
+    // Dragging around `<label>` containing `<input>` selects `<input>` when tightly matched.
+    expect(
+      elementsInBox(document, { x: 10, y: 90, width: 140, height: 26 }, everything).map((e) => e.id)
+    ).toEqual(["inp"])
+  })
 })
 
 describe("alikeElements", () => {
@@ -76,5 +115,25 @@ describe("alikeElements", () => {
   it("matches classless elements under the same kind of parent", () => {
     const alike = alikeElements(document, document.getElementById("plain")!, everything)
     expect(alike.map((element) => element.id)).toEqual(["plain"])
+  })
+
+  it("promotes an SVG child primitive to its enclosing svg instead of matching unrelated paths", () => {
+    document.body.innerHTML = `
+      <div id="icons">
+        <button><svg id="i1" class="ico"><path id="p1" /></svg></button>
+        <button><svg id="i2" class="ico"><path id="p2" /></svg></button>
+        <div class="chart"><svg id="other"><path id="p3" /></svg></div>
+      </div>`
+    layOut({
+      "*": [0, 0, 0, 0],
+      "#i1": [0, 0, 16, 16],
+      "#p1": [2, 2, 12, 12],
+      "#i2": [20, 0, 16, 16],
+      "#p2": [22, 2, 12, 12],
+      "#other": [40, 0, 40, 40],
+      "#p3": [42, 2, 36, 36],
+    })
+    const alike = alikeElements(document, document.getElementById("p1")!, everything)
+    expect(alike.map((element) => element.id)).toEqual(["i1", "i2"])
   })
 })
